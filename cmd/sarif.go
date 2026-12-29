@@ -10,6 +10,7 @@ import (
 
 	"github.com/getplumber/plumber/control"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
+	"github.com/getplumber/plumber/internal/ir"
 )
 
 // reportFilePath normalizes a finding's file path for security-report
@@ -50,9 +51,19 @@ type sarifLog struct {
 }
 
 type sarifRun struct {
-	Tool        sarifTool         `json:"tool"`
-	Results     []sarifResult     `json:"results"`
-	Invocations []sarifInvocation `json:"invocations,omitempty"`
+	Tool                     sarifTool             `json:"tool"`
+	Results                  []sarifResult         `json:"results"`
+	Invocations              []sarifInvocation     `json:"invocations,omitempty"`
+	VersionControlProvenance []sarifVersionControl `json:"versionControlProvenance,omitempty"`
+}
+
+// sarifVersionControl is a SARIF versionControlDetails object: it ties the
+// run to the analyzed commit (#443). repositoryUri is required by the SARIF
+// spec, so the whole entry is emitted only when it can be filled.
+type sarifVersionControl struct {
+	RepositoryURI string `json:"repositoryUri"`
+	RevisionID    string `json:"revisionId,omitempty"`
+	Branch        string `json:"branch,omitempty"`
 }
 
 // sarifInvocation carries tool-level (not finding-level) messages. We use
@@ -129,9 +140,17 @@ type sarifResult struct {
 	// results — evaluated-clean, skipped-by-config, and
 	// could-not-fully-evaluate respectively. When Kind is anything
 	// other than "fail" the spec requires Level to be "none".
-	Kind       string          `json:"kind,omitempty"`
-	Level      string          `json:"level"`
-	Message    sarifText       `json:"message"`
+	Kind    string    `json:"kind,omitempty"`
+	Level   string    `json:"level"`
+	Message sarifText `json:"message"`
+	// Locations holds exactly one location, always a file of the scanned
+	// repository: a nested finding's is the workflow step that pulls the
+	// chain in, never the container that holds the reference. Code Scanning
+	// rejects the WHOLE upload when any location, a related one included,
+	// carries a URI whose scheme is not the checkout's (invoke-ai/InvokeAI
+	// run 41127816328, 2026-10-30: `SARIF URI scheme "https" did not match
+	// the checkout URI scheme "file"`), so the container line travels in the
+	// message (sarifContainerNote) and in the `url` property instead.
 	Locations  []sarifLocation `json:"locations,omitempty"`
 	Properties map[string]any  `json:"properties,omitempty"`
 }
@@ -152,6 +171,33 @@ type sarifArtifact struct {
 type sarifRegion struct {
 	StartLine int `json:"startLine"`
 }
+
+// sarifContainerNote is the tail of a nested finding's message (spec section
+// 6, amended 2026-10-30): the container line that holds the reference, as an
+// embedded link (SARIF 2.1.0 section 3.11.6, the syntax sarifMessage already
+// uses for the issue code) to the blob URL the finding links to. It is a
+// message and not a related location because Code Scanning rejects the whole
+// upload for a location URI outside the checkout. Empty for a direct finding,
+// for one under a local outermost composite (its container is a file of the
+// scanned repository, ruling L2), and when the finding carries no web link.
+func sarifContainerNote(f opaengine.Finding) string {
+	if !control.NestedRemediationApplies(reasonsArrayToStrings(f.Data["via"])) {
+		return ""
+	}
+	definedIn, _ := f.Data["definedIn"].(string)
+	repo, ref, file, line, ok := ir.SplitDefinedIn(definedIn)
+	web := strings.HasPrefix(f.URL, "https://") || strings.HasPrefix(f.URL, "http://")
+	if !ok || repo == "" || line <= 0 || !web {
+		return ""
+	}
+	return fmt.Sprintf(" (defined in [%s@%s, %s line %d](%s))", sarifLinkEscaper.Replace(repo), sarifLinkEscaper.Replace(ref), sarifLinkEscaper.Replace(file), line, sarifLinkTargetEscaper.Replace(f.URL))
+}
+
+// sarifLinkTargetEscaper percent-encodes, in an embedded link's target, the
+// parentheses that would end the target early (section 3.11.6 delimits it
+// with `(` and `)`): a container path may carry them, and the encoded URL
+// stays the same resource.
+var sarifLinkTargetEscaper = strings.NewReplacer("(", "%28", ")", "%29")
 
 func sarifLevel(sev string) string {
 	switch control.IssueSeverity(sev) {
@@ -182,14 +228,15 @@ func sarifSecuritySeverity(sev string) string {
 // codes registry); results carry a file/line location when the finding
 // has one.
 //
-// GitHub Code Scanning rejects any result without at least one location
-// ("expected at least one location") and the location's URI must resolve to
-// a committed file. Repository-level findings (branch protection and other
-// settings controls) have no source file, so they are anchored to
-// fallbackURI — the effective .plumber.yaml, the file where those controls
-// are enabled and which is always committed for a run to happen. When
-// fallbackURI is itself empty the result is emitted location-less (still
-// valid SARIF; only Code Scanning is that strict).
+// GitHub Code Scanning rejects the WHOLE upload when any result lacks a
+// location ("expected at least one location"). Repository-level findings
+// (branch protection and other settings controls) have no source file, so
+// they are anchored to fallbackURI, the effective .plumber.yaml when the run
+// read one from disk, and otherwise to the repository root ".", which Code
+// Scanning accepts as a location (verified by upload, 2026-09-28) and which
+// is the honest anchor for a finding about the repository itself. A
+// location-less result is valid SARIF but costs every other alert of the
+// run, which is what the boutique-api upload failure showed.
 
 // sarifRuleFor builds the rules[] entry for an issue code from the codes
 // registry (nil info falls back to the bare code). Shared by the finding
@@ -324,7 +371,75 @@ func sarifCodeSpanJob(f opaengine.Finding) string {
 	return strings.ReplaceAll(msg, `'`+f.Job+`'`, span)
 }
 
+// repoRootURI anchors a repository-level finding when no config file is on
+// disk: the repository root, the one path every commit has.
+const repoRootURI = "."
+
+// sarifContextualSeverity reads the gate AnnotateFindingsV4 (control/annotate.go)
+// leaves on a finding: Data["baseSeverity"] is written on every finding it
+// touches, so its presence alone (whatever string it holds, even if empty)
+// says this run priced the finding under scoring-v4 and f.Severity now holds
+// the contextual value, not the registered one. Absent, this is a v3 run (or
+// a v4 request that fell back to v3), and the caller must fall back to the
+// registry exactly as before (no global ScoreProfile check needed), and the
+// v3 path stays byte-identical to pre-v4 output.
+func sarifContextualSeverity(f opaengine.Finding) (string, bool) {
+	_, ok := f.Data["baseSeverity"]
+	if !ok {
+		return "", false
+	}
+	return f.Severity, true
+}
+
+// sarifRank orders a severity string low..critical for the rule-level
+// aggregate below; control.TierRank already orders exactly this vocabulary
+// (critical/high/medium/low) for attack-path tiers, and IssueSeverity shares
+// the same string values, so it is reused rather than duplicated here.
+func sarifRank(severity string) int {
+	return control.TierRank(control.PathTier(severity))
+}
+
 func buildSARIF(findings []opaengine.Finding, fallbackURI, provider string) sarifLog {
+	if fallbackURI == "" {
+		fallbackURI = repoRootURI
+	}
+
+	// First pass: per code, the registry/today fallback severity (unchanged
+	// from before), and, when at least one of this run's findings for that
+	// code carries the v4 gate, the HIGHEST contextual severity among them,
+	// so a rule with several results at different contextual severities is
+	// never bucketed under its lowest one.
+	infoByCode := map[string]*control.ErrorCodeInfo{}
+	fallbackSeverity := map[string]string{}
+	contextualMaxSeverity := map[string]string{}
+	for _, f := range findings {
+		if f.Code == "" {
+			continue
+		}
+		info, seen := infoByCode[f.Code]
+		if !seen {
+			info = control.LookupCode(control.ErrorCode(f.Code))
+			infoByCode[f.Code] = info
+		}
+		fb := f.Severity
+		if info != nil {
+			fb = string(info.Severity)
+		}
+		fallbackSeverity[f.Code] = fb
+
+		if contextual, ok := sarifContextualSeverity(f); ok {
+			if cur, has := contextualMaxSeverity[f.Code]; !has || sarifRank(contextual) > sarifRank(cur) {
+				contextualMaxSeverity[f.Code] = contextual
+			}
+		}
+	}
+	ruleSeverityFor := func(code string) string {
+		if sev, ok := contextualMaxSeverity[code]; ok {
+			return sev
+		}
+		return fallbackSeverity[code]
+	}
+
 	rulesByID := map[string]sarifRule{}
 	results := make([]sarifResult, 0, len(findings))
 
@@ -332,27 +447,61 @@ func buildSARIF(findings []opaengine.Finding, fallbackURI, provider string) sari
 		if f.Code == "" {
 			continue
 		}
+		info := infoByCode[f.Code]
 
-		// The codes registry is the source of truth for a code's severity
-		// (it drives the score, the terminal output, and the GitLab SAST
-		// report). Use it for both the rule and the result so the SARIF is
-		// internally consistent and agrees with the other outputs; fall back
-		// to the finding's own severity only for codes not in the registry.
-		info := control.LookupCode(control.ErrorCode(f.Code))
-		severity := f.Severity
-		if info != nil {
-			severity = string(info.Severity)
+		// Under v4 (the gate above) the result's own severity is
+		// the finding's contextual value; under v3, the codes registry is
+		// the source of truth for a code's severity (it drives the score,
+		// the terminal output, and the GitLab SAST report), so the result
+		// stays byte-identical to before this change.
+		severity := fallbackSeverity[f.Code]
+		if contextual, ok := sarifContextualSeverity(f); ok {
+			severity = contextual
 		}
 
 		if _, seen := rulesByID[f.Code]; !seen {
-			rulesByID[f.Code] = sarifRuleFor(f.Code, severity, provider, info)
+			rulesByID[f.Code] = sarifRuleFor(f.Code, ruleSeverityFor(f.Code), provider, info)
 		}
 
 		res := sarifResult{
 			RuleID:  f.Code,
 			Kind:    "fail",
 			Level:   sarifLevel(severity),
-			Message: sarifText{Text: sarifMessage(f, info)},
+			Message: sarifText{Text: sarifMessage(f, info) + sarifContainerNote(f)},
+		}
+		// The explanation (the path's plain-language sentence, written only
+		// on the finding that anchors a path) rides on the message itself:
+		// SARIF viewers and Code Scanning's inline PR comment both render
+		// message.text, and nothing else here is guaranteed to surface.
+		// The role line is NOT appended here: it lives in
+		// properties below, for a consumer that wants it structured.
+		// The sentence quotes names from the scanned workflow, so it is
+		// escaped like the message body: the message carries an embedded
+		// link (sarifMessage), and a job named like a link must stay text.
+		if expl, ok := f.Data["explanation"].(string); ok && expl != "" {
+			res.Message.Text += "\n\n" + sarifLinkEscaper.Replace(expl)
+		}
+		// plumber/role, plumber/pathIds and plumber/baseSeverity
+		// ride in the property bag, written only when present on the
+		// finding, so a v3 result (nothing in Data) carries none of them and
+		// stays byte-identical to before this change.
+		if role, ok := f.Data["role"].(string); ok && role != "" {
+			if res.Properties == nil {
+				res.Properties = map[string]any{}
+			}
+			res.Properties["plumber/role"] = role
+		}
+		if ids, ok := f.Data["pathIds"].([]string); ok && len(ids) > 0 {
+			if res.Properties == nil {
+				res.Properties = map[string]any{}
+			}
+			res.Properties["plumber/pathIds"] = ids
+		}
+		if base, ok := f.Data["baseSeverity"].(string); ok && base != "" {
+			if res.Properties == nil {
+				res.Properties = map[string]any{}
+			}
+			res.Properties["plumber/baseSeverity"] = base
 		}
 		if f.Fingerprint != "" {
 			res.PartialFingerprints = map[string]string{
@@ -370,7 +519,22 @@ func buildSARIF(findings []opaengine.Finding, fallbackURI, provider string) sari
 		// VS Code SARIF viewer) can surface it without breaking the
 		// Code Scanning ingestion contract.
 		if f.URL != "" {
-			res.Properties = map[string]any{"url": f.URL}
+			if res.Properties == nil {
+				res.Properties = map[string]any{}
+			}
+			res.Properties["url"] = f.URL
+		}
+		// The policies that reported this finding (platform mode, spec s5).
+		// SARIF has no first-class field for it and the results are the
+		// UNION of every policy run, so the property bag is where the policy
+		// dimension lives: one alert, tagged with every policy it belongs
+		// to. Absent on a standalone run, where an empty array would read as
+		// "no policy covers this".
+		if len(f.Policies) > 0 {
+			if res.Properties == nil {
+				res.Properties = map[string]any{}
+			}
+			res.Properties["policies"] = f.Policies
 		}
 		if uri := reportFilePath(f.File); uri != "" {
 			phys := sarifPhysical{ArtifactLocation: sarifArtifact{URI: uri}}
@@ -378,9 +542,10 @@ func buildSARIF(findings []opaengine.Finding, fallbackURI, provider string) sari
 				phys.Region = &sarifRegion{StartLine: f.Line}
 			}
 			res.Locations = []sarifLocation{{PhysicalLocation: phys}}
-		} else if fallbackURI != "" {
+		} else {
 			// Repo-level finding with no source file: anchor it to the config
-			// file (no region) so Code Scanning accepts the result.
+			// file, or to the repository root, with no region, so Code
+			// Scanning accepts the result and with it the whole upload.
 			res.Locations = []sarifLocation{{PhysicalLocation: sarifPhysical{
 				ArtifactLocation: sarifArtifact{URI: fallbackURI},
 			}}}
@@ -439,9 +604,9 @@ func writeSARIFToFile(result *control.AnalysisResult, filePath, provider string)
 	// .plumber.yaml). Only anchor to it when it actually exists on disk: a
 	// zero-config run loads the embedded default and never writes a
 	// .plumber.yaml, so anchoring to that phantom path would emit a URI that
-	// maps to no committed file — Code Scanning silently drops or mis-maps it.
-	// When there is no real config file we drop the fallback location instead;
-	// a locationless result is valid SARIF, a phantom-path one is not.
+	// maps to no committed file. With no real config file the empty fallback
+	// makes buildSARIF anchor to the repository root instead: a location-less
+	// result is valid SARIF but makes Code Scanning reject the whole upload.
 	// provider routes per-provider Title/Description overrides from the codes
 	// registry into the rendered SARIF document.
 	fallbackURI := ""
@@ -449,6 +614,15 @@ func writeSARIFToFile(result *control.AnalysisResult, filePath, provider string)
 		fallbackURI = reportFilePath(configFile)
 	}
 	log := buildSARIF(result.Findings, fallbackURI, provider)
+	if len(log.Runs) > 0 && result.ArtifactRepoURI != "" {
+		// The analyzed commit, in SARIF's standard slot (#443). repositoryUri
+		// is required by the spec, so the entry rides on it being derivable.
+		log.Runs[0].VersionControlProvenance = []sarifVersionControl{{
+			RepositoryURI: result.ArtifactRepoURI,
+			RevisionID:    result.ArtifactCommitSHA,
+			Branch:        result.ArtifactRef,
+		}}
+	}
 	if len(log.Runs) > 0 {
 		notifs := make([]sarifNotification, 0, len(result.DegradedReasons)+len(result.Warnings))
 		// Error-level notifications for incomplete collection (#220), so the

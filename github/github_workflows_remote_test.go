@@ -3,11 +3,15 @@ package github
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/getplumber/plumber/internal/httpcount"
 	"github.com/getplumber/plumber/internal/ir"
 )
 
@@ -17,6 +21,9 @@ import (
 // wrapped or unwrapped form should work; tests use unwrapped for
 // brevity.
 func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+
+// gitBlob is the git blobs endpoint's answer for text.
+func gitBlob(text string) string { return `{"content":"` + b64(text) + `","encoding":"base64"}` }
 
 func TestScanGitHubWorkflowsRemote_HappyPath(t *testing.T) {
 	const ciYAML = `name: CI
@@ -45,29 +52,15 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0349d3a4ad11e92923b09a26
 `
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode([]map[string]any{
-			{"name": "ci.yml", "path": ".github/workflows/ci.yml", "type": "file"},
-			{"name": "release.yml", "path": ".github/workflows/release.yml", "type": "file"},
-			{"name": "README.md", "path": ".github/workflows/README.md", "type": "file"}, // ignored: not yml/yaml
-		})
+	swapGitRepo(t, gitRepo{
+		refs: []string{"refs/heads/main"},
+		files: map[string]fakeFile{
+			".github/workflows/ci.yml":      {text: ciYAML},
+			".github/workflows/release.yml": {text: releaseYAML},
+			".github/workflows/README.md":   {text: "doc"}, // ignored: not yml/yaml
+		},
 	})
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows/ci.yml", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"content":  b64(ciYAML),
-			"encoding": "base64",
-		})
-	})
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows/release.yml", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"content":  b64(releaseYAML),
-			"encoding": "base64",
-		})
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	swapRESTClient(t, server)
+	restRecorder(t, nil)
 
 	pipeline, partial, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "main", false, false, nil)
 	if err != nil {
@@ -86,26 +79,36 @@ jobs:
 	if len(pipeline.Jobs) != 2 {
 		t.Fatalf("expected 2 jobs, got %d: %+v", len(pipeline.Jobs), jobNames(pipeline.Jobs))
 	}
+
+	// The remote scan retains the fetched workflow files for the JSON report's
+	// analyzed-CI-config block (#443): the two YAML files with their content,
+	// under their repo-relative paths; the README is not a workflow and is
+	// excluded.
+	byPath := map[string]string{}
+	for _, w := range pipeline.AnalyzedWorkflows {
+		byPath[w.Path] = w.Content
+	}
+	if len(byPath) != 2 {
+		t.Fatalf("retained %d workflow files, want 2: %+v", len(byPath), pipeline.AnalyzedWorkflows)
+	}
+	if byPath[".github/workflows/ci.yml"] != ciYAML {
+		t.Errorf("ci.yml content = %q, want the fetched YAML verbatim", byPath[".github/workflows/ci.yml"])
+	}
+	if byPath[".github/workflows/release.yml"] != releaseYAML {
+		t.Errorf("release.yml content = %q, want the fetched YAML verbatim", byPath[".github/workflows/release.yml"])
+	}
+	if _, present := byPath[".github/workflows/README.md"]; present {
+		t.Error("README.md retained as a workflow file; it must be excluded")
+	}
 }
 
 func TestScanGitHubWorkflowsRemote_NoWorkflowsDir(t *testing.T) {
 	// An existing repo+ref that has no .github/workflows directory
-	// degrades gracefully to an empty pipeline (no findings fire).
-	// The listing 404s, but the repo and ref probes succeed, so this is
-	// distinguished from a missing repo/branch (which hard-errors, #222).
-	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "Not Found", http.StatusNotFound)
-	})
-	mux.HandleFunc("/repos/owner/repo", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"full_name": "owner/repo"})
-	})
-	mux.HandleFunc("/repos/owner/repo/commits/main", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"sha": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"})
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	swapRESTClient(t, server)
+	// degrades gracefully to an empty pipeline (no findings fire). The
+	// tree answers null while the repository and the ref exist, which
+	// tells it apart from a missing repo/branch (which hard-errors, #222).
+	swapGitRepo(t, gitRepo{refs: []string{"refs/heads/main"}, files: map[string]fakeFile{"README.md": {text: "x"}}})
+	restRecorder(t, nil)
 
 	pipeline, partial, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "main", false, false, nil)
 	if err != nil {
@@ -121,18 +124,10 @@ func TestScanGitHubWorkflowsRemote_NoWorkflowsDir(t *testing.T) {
 
 func TestScanGitHubWorkflowsRemote_NonexistentRepoErrors(t *testing.T) {
 	// #222: a repo that does not exist must be a hard error, not an empty
-	// pipeline that the scorer renders as 100% compliant. The workflows
-	// listing 404s (the repo is gone) and so does the repo-existence probe.
-	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "Not Found", http.StatusNotFound)
-	})
-	mux.HandleFunc("/repos/owner/repo", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "Not Found", http.StatusNotFound)
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	swapRESTClient(t, server)
+	// pipeline that the scorer renders as 100% compliant. GitHub answers
+	// the repository null.
+	swapGitRepo(t, gitRepo{missing: true})
+	restRecorder(t, nil)
 
 	_, _, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "main", false, false, nil)
 	if err == nil {
@@ -145,23 +140,9 @@ func TestScanGitHubWorkflowsRemote_NonexistentRepoErrors(t *testing.T) {
 
 func TestScanGitHubWorkflowsRemote_NonexistentBranchErrors(t *testing.T) {
 	// #222: a branch that does not exist must be a hard error. The repo
-	// exists (200) but the requested ref 404s, as does the workflows listing.
-	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows", func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "Not Found", http.StatusNotFound)
-	})
-	mux.HandleFunc("/repos/owner/repo", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"full_name": "owner/repo"})
-	})
-	mux.HandleFunc("/repos/owner/repo/commits/lolxkdaksjdad", func(w http.ResponseWriter, _ *http.Request) {
-		// Real GitHub answers a missing ref on the commits endpoint with
-		// 422 "No commit found for SHA", not 404.
-		w.WriteHeader(http.StatusUnprocessableEntity)
-		_ = json.NewEncoder(w).Encode(map[string]any{"message": "No commit found for SHA: lolxkdaksjdad"})
-	})
-	server := httptest.NewServer(mux)
-	defer server.Close()
-	swapRESTClient(t, server)
+	// exists but no candidate of the ref (branch, tag, as written) does.
+	swapGitRepo(t, gitRepo{refs: []string{"refs/heads/main"}, files: map[string]fakeFile{".github/workflows/ci.yml": {text: "on: push"}}})
+	restRecorder(t, nil)
 
 	_, _, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "lolxkdaksjdad", false, false, nil)
 	if err == nil {
@@ -184,16 +165,15 @@ jobs:
     runs-on: ubuntu-latest
     steps: [{ run: echo ok }]
 `
+	// broken.yml comes back truncated, so it reads over REST, which fails.
+	swapGitRepo(t, gitRepo{
+		refs: []string{"refs/heads/main"},
+		files: map[string]fakeFile{
+			".github/workflows/good.yml":   {text: goodYAML},
+			".github/workflows/broken.yml": {text: "on: pu", truncated: true},
+		},
+	})
 	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode([]map[string]any{
-			{"name": "good.yml", "path": ".github/workflows/good.yml", "type": "file"},
-			{"name": "broken.yml", "path": ".github/workflows/broken.yml", "type": "file"},
-		})
-	})
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows/good.yml", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"content": b64(goodYAML), "encoding": "base64"})
-	})
 	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows/broken.yml", func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	})
@@ -213,16 +193,130 @@ jobs:
 	}
 }
 
+func TestScanGitHubWorkflowsRemote_RetainsUnparseableFile(t *testing.T) {
+	// A file that fetches successfully but fails to parse is still retained on
+	// AnalyzedWorkflows (recorded before the parse, #443), so the analyzed CI
+	// file is reported even when it does not parse; the parse failure lands as
+	// an invalid workflow, not a partial error (#517). Mirror of the local
+	// collectWorkflowJobs guarantee.
+	const brokenYAML = "jobs: [unterminated\n"
+	swapGitRepo(t, gitRepo{refs: []string{"refs/heads/main"}, files: map[string]fakeFile{".github/workflows/broken.yml": {text: brokenYAML}}})
+	restRecorder(t, nil)
+
+	pipeline, partial, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "main", false, false, nil)
+	if err != nil {
+		t.Fatalf("unexpected hard error: %v", err)
+	}
+	if len(partial) != 0 {
+		t.Errorf("expected no partial errors for the unparseable file, got %d: %v", len(partial), partial)
+	}
+	if len(pipeline.InvalidWorkflows) != 1 {
+		t.Fatalf("expected 1 invalid workflow, got %d: %+v", len(pipeline.InvalidWorkflows), pipeline.InvalidWorkflows)
+	}
+	if pipeline.InvalidWorkflows[0].Path != ".github/workflows/broken.yml" {
+		t.Errorf("invalid workflow path = %q, want %q", pipeline.InvalidWorkflows[0].Path, ".github/workflows/broken.yml")
+	}
+	if len(pipeline.AnalyzedWorkflows) != 1 {
+		t.Fatalf("expected the unparseable file to still be retained, got %d: %+v", len(pipeline.AnalyzedWorkflows), pipeline.AnalyzedWorkflows)
+	}
+	w := pipeline.AnalyzedWorkflows[0]
+	if w.Path != ".github/workflows/broken.yml" || w.Content != brokenYAML {
+		t.Errorf("retained workflow = %+v, want the fetched path and verbatim content despite the parse failure", w)
+	}
+}
+
+func TestScanGitHubWorkflowsRemote_InvalidWorkflowReportedSeparately(t *testing.T) {
+	// Mirrors the local-scan test: an undefined YAML anchor fetches fine but
+	// GitHub refuses to run it. It must not withhold the whole run (#517).
+	const goodYAML = `name: good
+on: [push]
+jobs:
+  ok:
+    runs-on: ubuntu-latest
+    steps: [{ run: echo ok }]
+`
+	const anchorYAML = `name: Anchor Aliases
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: *checkout_with
+`
+	swapGitRepo(t, gitRepo{
+		refs: []string{"refs/heads/main"},
+		files: map[string]fakeFile{
+			".github/workflows/good.yml":           {text: goodYAML},
+			".github/workflows/anchor-aliases.yml": {text: anchorYAML},
+		},
+	})
+	restRecorder(t, nil)
+
+	pipeline, partial, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "main", false, false, nil)
+	if err != nil {
+		t.Fatalf("unexpected hard error: %v", err)
+	}
+	if len(partial) != 0 {
+		t.Fatalf("expected no partial errors, got %v", partial)
+	}
+	if len(pipeline.Jobs) != 1 {
+		t.Fatalf("expected 1 job from the valid file only, got %d", len(pipeline.Jobs))
+	}
+	if len(pipeline.InvalidWorkflows) != 1 {
+		t.Fatalf("expected 1 invalid workflow, got %d: %+v", len(pipeline.InvalidWorkflows), pipeline.InvalidWorkflows)
+	}
+	inv := pipeline.InvalidWorkflows[0]
+	if inv.Path != ".github/workflows/anchor-aliases.yml" {
+		t.Errorf("path = %q, want %q", inv.Path, ".github/workflows/anchor-aliases.yml")
+	}
+	if !strings.Contains(inv.Error, "unknown anchor 'checkout_with'") {
+		t.Errorf("error = %q, want it to contain %q", inv.Error, "unknown anchor 'checkout_with'")
+	}
+}
+
+// TestScanGitHubWorkflowsRemote_InvalidWorkflowsSortedByPath pins parity
+// with the local scanner (github/github_workflows.go): InvalidWorkflows
+// is sorted by path regardless of the order the listing names the files
+// in, not just however the Contents API happened to return them.
+func TestScanGitHubWorkflowsRemote_InvalidWorkflowsSortedByPath(t *testing.T) {
+	const anchorYAML = `on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: *checkout_with
+`
+	const unterminatedYAML = "jobs: [unterminated\n"
+	swapGitRepo(t, gitRepo{
+		refs: []string{"refs/heads/main"},
+		files: map[string]fakeFile{
+			".github/workflows/zebra.yml": {text: anchorYAML},
+			".github/workflows/alpha.yml": {text: unterminatedYAML},
+		},
+	})
+	restRecorder(t, nil)
+
+	pipeline, _, err := ScanGitHubWorkflowsRemote("", "owner", "repo", "main", false, false, nil)
+	if err != nil {
+		t.Fatalf("unexpected hard error: %v", err)
+	}
+	if len(pipeline.InvalidWorkflows) != 2 {
+		t.Fatalf("expected 2 invalid workflows, got %d: %+v", len(pipeline.InvalidWorkflows), pipeline.InvalidWorkflows)
+	}
+	if pipeline.InvalidWorkflows[0].Path != ".github/workflows/alpha.yml" || pipeline.InvalidWorkflows[1].Path != ".github/workflows/zebra.yml" {
+		t.Errorf("InvalidWorkflows not sorted by path: %+v", pipeline.InvalidWorkflows)
+	}
+}
+
 func TestScanGitHubWorkflowsRemote_BadEncoding(t *testing.T) {
 	// Defensive: if the API returns content under a non-base64
 	// encoding (today none does, but the field exists), surface the
-	// failure as a partial error rather than corrupting the parse.
+	// failure as a partial error rather than corrupting the parse. The
+	// file reads over REST because the tree answer truncated it.
+	swapGitRepo(t, gitRepo{refs: []string{"HEAD"}, files: map[string]fakeFile{".github/workflows/ci.yml": {text: "on:", truncated: true}}})
 	mux := http.NewServeMux()
-	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode([]map[string]any{
-			{"name": "ci.yml", "path": ".github/workflows/ci.yml", "type": "file"},
-		})
-	})
 	mux.HandleFunc("/repos/owner/repo/contents/.github/workflows/ci.yml", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"content": "raw-bytes-without-encoding", "encoding": "utf-8"})
 	})
@@ -283,3 +377,84 @@ func TestIsAuthTokenMissing(t *testing.T) {
 type stubError struct{ msg string }
 
 func (s *stubError) Error() string { return s.msg }
+
+// TestScanGitHubWorkflowsRemote_GraphQLClientError: without a GraphQL
+// client the scan stops before any request. The missing-token error keeps
+// its actionable message, unwrapped; any other names the client.
+func TestScanGitHubWorkflowsRemote_GraphQLClientError(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name    string
+		err     error
+		wantMsg string
+	}{
+		{"no token", ErrAuthRequired, ErrAuthRequired.Error()},
+		{"other error", boom, "github graphql client: boom"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			swapScannedRepoGraphQL(t, nil, tc.err)
+			paths := restRecorder(t, nil)
+			p, partial, err := ScanGitHubWorkflowsRemote("", "acme", "app", "main", false, false, nil)
+			if p != nil || len(partial) != 0 {
+				t.Errorf("pipeline = %v, partial = %v; want neither", p, partial)
+			}
+			if err == nil || err.Error() != tc.wantMsg || !errors.Is(err, tc.err) {
+				t.Errorf("err = %v, want %q", err, tc.wantMsg)
+			}
+			if len(*paths) != 0 {
+				t.Errorf("REST paths = %v, want no request", *paths)
+			}
+		})
+	}
+}
+
+// TestNewGoghRESTClient: the REST client of the scanned repository sends
+// through httpcount.MemoTransport, so its requests are counted and a
+// repeated GET is answered from memory. An empty host is api.github.com;
+// a GitHub Enterprise Server host is that host's API.
+func TestNewGoghRESTClient(t *testing.T) {
+	for _, tc := range []struct{ name, host, wantHost, wantPath string }{
+		{"github.com", "", "api.github.com", "/repos/acme/app"},
+		{"enterprise", "ghes.example.com", "ghes.example.com", "/api/v3/repos/acme/app"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, env := range []string{"GITHUB_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"} {
+				t.Setenv(env, "")
+			}
+			t.Setenv("GH_TOKEN", "ghp_scan")
+			t.Setenv("GH_ENTERPRISE_TOKEN", "ghp_scan")
+			t.Setenv("GH_CONFIG_DIR", t.TempDir())
+			t.Setenv("GH_PATH", filepath.Join(t.TempDir(), "no-gh"))
+			var got []*http.Request
+			orig := httpcount.MemoTransport
+			httpcount.MemoTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				got = append(got, r)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Request:    r,
+				}, nil
+			})
+			t.Cleanup(func() { httpcount.MemoTransport = orig })
+
+			rest, err := newGoghRESTClient(tc.host)
+			if err != nil {
+				t.Fatalf("client: %v", err)
+			}
+			var out map[string]any
+			if err := rest.Get("repos/acme/app", &out); err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			if len(got) != 1 {
+				t.Fatalf("httpcount.MemoTransport saw %d requests, want 1", len(got))
+			}
+			if got[0].URL.Host != tc.wantHost || got[0].URL.Path != tc.wantPath {
+				t.Errorf("request = %s%s, want %s%s", got[0].URL.Host, got[0].URL.Path, tc.wantHost, tc.wantPath)
+			}
+			if auth := got[0].Header.Get("Authorization"); auth != "token ghp_scan" {
+				t.Errorf("Authorization = %q, want the run's token", auth)
+			}
+		})
+	}
+}

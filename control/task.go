@@ -3,13 +3,17 @@ package control
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
+	"strings"
 	"time"
 
+	"github.com/getplumber/plumber/capability"
 	"github.com/getplumber/plumber/configuration"
 	"github.com/getplumber/plumber/gitlab"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 	"github.com/getplumber/plumber/internal/ir"
+	"github.com/getplumber/plumber/internal/repofs"
 	"github.com/getplumber/plumber/policies"
 	"github.com/getplumber/plumber/utils"
 	"github.com/sirupsen/logrus"
@@ -33,10 +37,12 @@ const opaEvaluateTimeout = 2 * time.Minute
 // the catalog in catalog.go.
 const controlBranchMustBeProtected = "branchMustBeProtected"
 const controlMutableRemoteExec = "actionsMustNotExecuteMutableRemoteCode"
+const controlWorkflowsMustBeValid = "workflowsMustBeValid"
 const controlMRApprovalRulesMinApprovals = "mergeRequestApprovalRulesMustRequireMinimumApprovals"
 const controlMRApprovalRulesCoverAllBranches = "mergeRequestApprovalRulesMustCoverAllProtectedBranches"
 const controlMRApprovalSettings = "mergeRequestApprovalSettingsMustBeCompliant"
 const controlMRSettings = "mergeRequestSettingsMustBeCompliant"
+const controlProjectMemberQuota = "numberOfProjectMembersMustRespectQuota"
 
 // mrApprovalRuleControlEnabled reports whether either merge-request
 // approval-rule control (ISSUE-502/504) is active for this run. Both read the
@@ -126,6 +132,27 @@ func mrSettingsControlEnabled(conf *configuration.Configuration) bool {
 	return c != nil && c.IsEnabled() && shouldRunControl(controlMRSettings, conf)
 }
 
+// omitUnreadMergeGates drops from the engine configuration the merge gate
+// expectations (pipelinesMustSucceed, allThreadsMustBeResolved) the project's
+// settings did not carry: the projection holds a false nobody read, and the
+// rule compares only the keys it finds, so the eight settings that were read
+// keep their real deviations and the finding never names an unread gate. The
+// control is marked not evaluable afterwards, only when nothing deviates
+// (markMergeGatesGap). This is the single placement both the run-level and the
+// per-policy evaluation go through.
+func omitUnreadMergeGates(engineCfg map[string]any, pipeline *ir.NormalizedPipeline) {
+	if pipeline == nil || pipeline.MRSettings == nil || len(pipeline.MRSettings.UnreadGates) == 0 {
+		return
+	}
+	entry, ok := engineCfg["mergeRequestSettingsMustBeCompliant"].(map[string]any)
+	if !ok {
+		return
+	}
+	for _, key := range pipeline.MRSettings.UnreadGates {
+		delete(entry, key)
+	}
+}
+
 // mrSettingsPremiumFieldsNeedingUpgrade returns the Premium/Ultimate MR-setting
 // expectations that read as OFF while the config expects them ON (merge trains,
 // merged-results pipelines). These features require a paid tier and the project
@@ -153,6 +180,25 @@ func mrSettingsPremiumFieldsNeedingUpgrade(conf *configuration.Configuration, pr
 
 const controlSecurityPolicy = "projectMustHaveSecurityPolicySource"
 
+// controlTagMustBeProtected is referenced directly to decide whether to
+// collect the tag protection rules and tag names (ISSUE-510) before
+// invoking the Rego engine. The collection reads no control field, so a
+// plain gate is enough: there is no per-policy scope to merge.
+const controlTagMustBeProtected = "tagMustBeProtected"
+
+// tagProtectionControlEnabledFor returns the gate reporting whether
+// tagMustBeProtected is active on provider for a configuration, for
+// anyCollectionConfig.
+func tagProtectionControlEnabledFor(provider string) func(*configuration.Configuration) bool {
+	return func(conf *configuration.Configuration) bool {
+		if conf == nil || conf.PlumberConfig == nil {
+			return false
+		}
+		c := conf.PlumberConfig.ControlsFor(provider).TagMustBeProtected
+		return c != nil && c.IsEnabled() && shouldRunControl(controlTagMustBeProtected, conf)
+	}
+}
+
 // securityPolicyControlEnabled reports whether the security-policy-project
 // linkage control (ISSUE-601) is active for this run. Its linkage is read by
 // its own GraphQL collection, independent of the REST protection endpoints, so
@@ -163,6 +209,26 @@ func securityPolicyControlEnabled(conf *configuration.Configuration) bool {
 	}
 	c := conf.PlumberConfig.GetProjectMustHaveSecurityPolicySourceConfig()
 	return c != nil && c.IsEnabled() && shouldRunControl(controlSecurityPolicy, conf)
+}
+
+// projectMemberQuotaControlEnabled reports whether the member quota control
+// (ISSUE-507) is active for this run, which is what gates the members
+// collection: a run with the control off makes no members request at all.
+func projectMemberQuotaControlEnabled(conf *configuration.Configuration) bool {
+	if conf == nil || conf.PlumberConfig == nil {
+		return false
+	}
+	c := conf.PlumberConfig.GetNumberOfProjectMembersMustRespectQuotaConfig()
+	return c != nil && c.IsEnabled() && shouldRunControl(controlProjectMemberQuota, conf)
+}
+
+// projectMemberQuotaHasBound reports whether the control is active AND has at
+// least one bound set. Enabled with no bound asserts nothing (config_required),
+// so a listing of up to 20 pages would be fetched for a verdict that cannot
+// exist: the fetch is gated on this, the lane marking on the wider gate above.
+func projectMemberQuotaHasBound(conf *configuration.Configuration) bool {
+	return projectMemberQuotaControlEnabled(conf) &&
+		!configuration.IsUnconfigured(conf.PlumberConfig, configuration.ProviderGitLab, controlProjectMemberQuota)
 }
 
 // protectionDataNeeded reports whether any control needs the GitLab protection
@@ -237,6 +303,26 @@ func shouldScanMutableExec(conf *configuration.Configuration) bool {
 	return shouldRunControl(controlMutableRemoteExec, conf)
 }
 
+// workflowsMustBeValidActive reports whether workflowsMustBeValid is
+// active for this run: enabled in .plumber.yaml (a control absent from
+// the loaded config, or an explicit enabled: false, both read as not
+// enabled by EnabledOnlyControlConfig.IsEnabled) and not excluded by
+// --controls / --skip-controls. When it is not active, an invalid
+// workflow file is not reported as a finding, so the collector must
+// fold it back into the degraded-collection path instead of letting it
+// vanish silently (#517 fix round 1, Important 1): an invalid file is
+// either a finding or a degraded cause, never neither.
+func workflowsMustBeValidActive(conf *configuration.Configuration) bool {
+	if conf == nil || conf.PlumberConfig == nil {
+		return false
+	}
+	cfg := conf.PlumberConfig.ControlsFor("github").WorkflowsMustBeValid
+	if cfg == nil || !cfg.IsEnabled() {
+		return false
+	}
+	return shouldRunControl(controlWorkflowsMustBeValid, conf)
+}
+
 // shouldRunControl applies --controls / --skip-controls filtering for a control.
 // If --controls is set, only listed controls are eligible.
 // Then --skip-controls removes controls from that eligible set.
@@ -271,9 +357,9 @@ func shouldRunControl(controlName string, conf *configuration.Configuration) boo
 }
 
 // reportProgress calls the optional progress callback if configured.
-func reportProgress(conf *configuration.Configuration, step, total int, message string) {
+func reportProgress(conf *configuration.Configuration, step int, message string) {
 	if conf.ProgressFunc != nil {
-		conf.ProgressFunc(step, total, message)
+		conf.ProgressFunc(step, analysisStepCount, message)
 	}
 }
 
@@ -287,12 +373,186 @@ func clearProgressLine(conf *configuration.Configuration) {
 // analysisStepCount is the total number of progress steps reported during analysis.
 const analysisStepCount = 18
 
+// applyGitLabVisibility copies the project visibility GitLab already reported
+// onto the pipeline. A nil project means no project at all, which reads as
+// unknown; in platform mode the project comes from the CI environment
+// (ProjectFromCIEnvironment), whose Visibility is read from
+// $CI_PROJECT_VISIBILITY, not from an API fetch.
+func applyGitLabVisibility(pipeline *ir.NormalizedPipeline, project *gitlab.Project) {
+	if project == nil {
+		pipeline.Visibility = ir.VisibilityUnknown
+		return
+	}
+	pipeline.Visibility = ir.NormalizeVisibility(project.Visibility)
+}
+
+// applyGitLabRegistryHost sets the container registry host the scanned
+// project's GitLab Function OCI references are trusted on. It is the host of
+// the image prefix GitLab reported for the project; when there is none (the
+// registry is disabled, or platform mode built the project from the CI
+// environment without an API call) it is derived from the configured
+// instance URL as registry.<instance host>, GitLab's default layout. It is
+// never read from CI_TEMPLATE_REGISTRY_HOST / CI_REGISTRY: the first points
+// at registry.gitlab.com on a self-managed instance, and the scanned
+// pipeline can redefine either to its own registry. A wrong derived guess
+// only withholds trust (false positives), it never grants any.
+func applyGitLabRegistryHost(pipeline *ir.NormalizedPipeline, project *gitlab.Project, gitlabURL string) {
+	if project != nil {
+		if prefix := strings.TrimSpace(project.ContainerRegistryImagePrefix); prefix != "" {
+			host, _, _ := strings.Cut(prefix, "/")
+			pipeline.RegistryHost = strings.ToLower(host)
+			return
+		}
+	}
+	if instanceHost := gitlabInstanceHost(gitlabURL); instanceHost != "" {
+		pipeline.RegistryHost = "registry." + instanceHost
+	}
+}
+
+// collectGitLabTagProtection reads the tag protection for
+// tagMustBeProtected when its lane is collected. A platform run reads the
+// snapshot's tag_protection lane and never asks GitLab (a job token cannot
+// list the protected tags); a missing or degraded lane returns nil and the
+// lane markers (MarkDegradedSnapshotLanes) say which it was. Otherwise nil
+// means not fetched. A failed read returns Known=false: a network failure
+// also degrades the run, a permission failure only leaves the control not
+// evaluated (markTagProtectionGap).
+func collectGitLabTagProtection(l *logrus.Entry, conf *configuration.Configuration, result *AnalysisResult) *gitlab.GitlabTagProtectionData {
+	if !anyCollectionConfig(conf, tagProtectionControlEnabledFor(configuration.ProviderGitLab)) {
+		return nil
+	}
+	result.markLaneCollected(laneGitLabTagProtection)
+	if conf.PlatformRun.Engaged() {
+		if fromSnapshot, served := gitlab.TagProtectionFromSnapshot(conf.PlatformRun); served {
+			return fromSnapshot
+		}
+		return nil
+	}
+	tagData, err := gitlab.CollectGitlabTagProtection(conf.ProjectPath, conf.GitlabToken, conf)
+	if err != nil {
+		if isNetworkError(err) {
+			// Same split as the other collectors: a network failure degrades
+			// the run, a permission failure leaves the control not evaluated.
+			markDegraded(result, degradedReasonTagProtectionPrefix+" (network or timeout)")
+		}
+		l.WithError(err).Warn("Tag protection could not be read; tagMustBeProtected will report not evaluated")
+	}
+	return tagData
+}
+
+// gitlabCheckoutIsAnalyzed reports whether the local checkout holds the
+// analyzed project at the analyzed ref, so files can be read from disk:
+// a plain local run (no --branch), or a platform run whose checkout is at
+// the analyzed ref. --branch in a local run names another ref, which the
+// working tree does not hold.
+func gitlabCheckoutIsAnalyzed(conf *configuration.Configuration) bool {
+	useCheckoutInPlatformMode := conf.PlatformRun.Engaged() &&
+		conf.CheckoutIsAnalyzedProject &&
+		gitlab.CheckoutIsAtRef(conf.Branch)
+	return useCheckoutInPlatformMode || (conf.Branch == "" && conf.IsLocalProject)
+}
+
+// attachMemberQuotaOnly is what an early return (a limited analysis, a failed
+// image collection) leaves of the member quota control: its collected data on
+// the result and its own finding, nothing else. The control reads the member
+// listing, never the pipeline, so it is the one verdict such a run can still
+// give; every other control stays unevaluated as before. The rule runs on a
+// pipeline holding only the member counts, and only this control's findings
+// are kept, so no other rule's reading of an empty pipeline can leak in.
+func attachMemberQuotaOnly(l *logrus.Entry, conf *configuration.Configuration, project *gitlab.Project, membersData *gitlab.GitlabMembersAnalysisData, result *AnalysisResult) {
+	result.MembersData = membersData
+	// A control the run does not cover (disabled, or filtered out by
+	// --controls / --skip-controls) gets no reason: its members were never
+	// collected, and marking it would report a failed collection nobody asked for.
+	if !projectMemberQuotaControlEnabled(conf) {
+		return
+	}
+	// Enabled with no bound asserts nothing, whether or not the counts were
+	// read (a served platform lane reads them regardless): config_required,
+	// the mark MarkUnconfiguredControls gives at the end of a full run, which
+	// this early return never reaches.
+	if configuration.IsUnconfigured(conf.PlumberConfig, configuration.ProviderGitLab, controlProjectMemberQuota) {
+		result.MarkNotEvaluable(controlProjectMemberQuota, ReasonConfigRequired)
+		return
+	}
+	if membersData == nil || !membersData.Known {
+		markMemberQuotaUnread(conf, result)
+		return
+	}
+	pipeline := gitlab.ToNormalizedPipeline(conf.ProjectPath, project.DefaultBranch, project.CiConfPath, nil, nil, nil, nil, nil, membersData)
+	findings, failures := evaluatePolicies(l, conf, "gitlab", pipeline)
+	// Only the failures this verdict depends on: a module that declares this
+	// control (narrowed to it, so a module shared with another control marks
+	// only this one) and engine-wide failures that name no control. Another
+	// control's failing module says nothing about a pipeline it never saw.
+	var own []policyFailure
+	for _, f := range failures {
+		if len(f.Controls) == 0 {
+			own = append(own, f)
+			continue
+		}
+		for _, c := range f.Controls {
+			if c == controlProjectMemberQuota {
+				f.Controls = []string{controlProjectMemberQuota}
+				own = append(own, f)
+				break
+			}
+		}
+	}
+	applyPolicyFailures(result, own)
+	for _, f := range findings {
+		if info := LookupCode(ErrorCode(f.Code)); info != nil && info.ControlName == controlProjectMemberQuota {
+			result.Findings = append(result.Findings, f)
+		}
+	}
+}
+
+// markMemberQuotaUnread gives the member quota control a not-evaluable reason
+// when its counts were not read and nothing recorded why. A reason already on
+// the result stands (first reason wins: a standalone unread listing is marked
+// by the collection block). In an engaged platform run the reason is the one
+// the full path gives for the same situation: MarkDegradedSnapshotLanes (the
+// markPlatformLaneGaps mechanism, which this early return never reaches),
+// scoped to this one control so no other control's status changes. Anything
+// that mechanism does not name is a collection that did not complete.
+func markMemberQuotaUnread(conf *configuration.Configuration, result *AnalysisResult) {
+	if _, marked := result.NotEvaluable[controlProjectMemberQuota]; marked {
+		return
+	}
+	if conf.PlatformRun.Engaged() {
+		var own []ControlEntry
+		for _, e := range GitLabControls(conf.PlumberConfig) {
+			if e.ControlName == controlProjectMemberQuota {
+				own = append(own, e)
+			}
+		}
+		result.MarkDegradedSnapshotLanes(own, conf.PlatformRun)
+	}
+	result.MarkNotEvaluable(controlProjectMemberQuota, ReasonCollectionFailed)
+}
+
+// DecidedOffPipeline reports whether the named control got its verdict on a
+// run whose CI configuration was unusable, without reading the pipeline: the
+// member quota control, once its member counts were read or a not-evaluable
+// reason was recorded for it. A summary that lists every control as skipped
+// on such a run exempts exactly these, so the verdict is not hidden.
+func (r *AnalysisResult) DecidedOffPipeline(controlName string) bool {
+	if r == nil || controlName != controlProjectMemberQuota {
+		return false
+	}
+	if _, marked := r.NotEvaluable[controlName]; marked {
+		return true
+	}
+	return r.MembersData != nil && r.MembersData.Known
+}
+
 // runRegoEngine invokes the experimental Rego/OPA rule engine on the
 // GitLab collector outputs and returns the aggregated findings. The
 // legacy Go controls always run and remain authoritative until parity
 // is reached (see phases 2+). On any failure the returned slice is nil
 // and the error is logged at Warn level so the overall analysis still
-// completes.
+// completes. The one error returned is a mise file that cannot be read
+// (scanPackageManagers), which stops the run.
 func runRegoEngine(
 	l *logrus.Entry,
 	conf *configuration.Configuration,
@@ -302,8 +562,10 @@ func runRegoEngine(
 	protectionData *gitlab.GitlabProtectionAnalysisData,
 	variablesData *gitlab.GitlabVariablesAnalysisData,
 	securityPolicyData *gitlab.SecurityPolicyData,
+	tagData *gitlab.GitlabTagProtectionData,
+	membersData *gitlab.GitlabMembersAnalysisData,
 	result *AnalysisResult,
-) []opaengine.Finding {
+) ([]opaengine.Finding, error) {
 	pipeline := gitlab.ToNormalizedPipeline(
 		conf.ProjectPath,
 		project.DefaultBranch,
@@ -313,14 +575,56 @@ func runRegoEngine(
 		protectionData,
 		variablesData,
 		securityPolicyData,
+		membersData,
 	)
+	applyGitLabVisibility(pipeline, project)
+	applyGitLabRegistryHost(pipeline, project, conf.GitlabURL)
+	pipeline.TagProtection = gitlab.BuildTagProtection(tagData)
+	// The checkout holds the analyzed ref: read it from disk. Otherwise
+	// read the project at the analyzed commit through the API.
+	src := packageSource{root: conf.GitRepoRoot}
+	if !gitlabCheckoutIsAnalyzed(conf) {
+		ref := gitlabMiseRef(project, result)
+		src = packageSource{remote: func() (repofs.Source, error) { return newGitLabRemoteFiles(conf, ref) }}
+	}
+	if err := scanPackageManagers(pipeline, conf, src); err != nil {
+		return nil, err
+	}
 	// Retained so a later per-policy evaluation can re-run the rules over the
 	// SAME collected data under a different policy's parameters, without
 	// re-collecting anything from the git host.
 	if result != nil {
 		result.Pipeline = pipeline
 	}
-	return evaluatePolicies(l, conf, "gitlab", pipeline)
+	findings, failures := evaluatePolicies(l, conf, "gitlab", pipeline)
+	applyPolicyFailures(result, failures)
+	attachSituation(l, conf, "gitlab", pipeline, result)
+	return findings, nil
+}
+
+// attachSituation runs the situation facts module on pipeline with the same
+// Rego config the controls themselves see (buildEngineConfig over the
+// provider's ControlsConfig) and records the result on result.Situation.
+// EvaluateSituation never fails the run: on error result.Situation still
+// holds the empty, unknown-exposure value and the error is logged at Warn
+// and recorded as a warning on the result, never a fake verdict (I3).
+func attachSituation(l *logrus.Entry, conf *configuration.Configuration, provider string, pipeline *ir.NormalizedPipeline, result *AnalysisResult) {
+	if result == nil {
+		return
+	}
+	controls := conf.PlumberConfig.ControlsFor(provider)
+	ctx, cancel := context.WithTimeout(context.Background(), opaEvaluateTimeout)
+	defer cancel()
+	sit, err := EvaluateSituation(ctx, pipeline, engineConfigFor(conf.PlumberConfig, controls, conf.GitlabURL))
+	result.Situation = sit
+	// A finding on a job no outsider can make run anchors no path: it is
+	// priced as an individual finding, downgraded, with the note.
+	markGatedFindings(result.Findings, sit)
+	markEventPolicyNotes(result.Findings, pipeline)
+	if err != nil {
+		l.WithError(err).Warn("situation facts unavailable")
+		result.Warnings = append(result.Warnings, "situation facts unavailable: "+err.Error())
+	}
 }
 
 // evaluatePolicies loads the embedded Rego policies and evaluates them
@@ -330,50 +634,89 @@ func runRegoEngine(
 // allowlist). conf.ControlsFilter / conf.SkipControlsFilter further
 // restrict which controls' findings reach the caller. Callers pass
 // "gitlab" or "github". Anything else returns no findings.
-func evaluatePolicies(l *logrus.Entry, conf *configuration.Configuration, provider string, pipeline *ir.NormalizedPipeline) []opaengine.Finding {
+//
+// A policy module that fails to evaluate is returned as a policyFailure with
+// the controls it declares, while the other modules' findings come back as
+// usual (#489); the caller hands the failures to applyPolicyFailures so the
+// run is degraded instead of reading as clean.
+// policyFS is the filesystem the embedded policies are loaded from; a test
+// seam so a deliberately broken module can be added next to the real ones.
+var policyFS fs.FS = policies.FS
+
+func evaluatePolicies(l *logrus.Entry, conf *configuration.Configuration, provider string, pipeline *ir.NormalizedPipeline) ([]opaengine.Finding, []policyFailure) {
 	// Empty (non-nil) so the eventual JSON output marshals an empty
 	// findings array as `[]`, not `null` — `null` makes downstream
 	// jq pipelines like `.findings[]` blow up on a clean run.
 	empty := []opaengine.Finding{}
 	// --no-controls: the user asked for no controls, so nothing is loaded
-	// and nothing is evaluated. Filtering the findings afterwards would not
-	// be equivalent: Engine.Evaluate returns on the first module error, so a
-	// single crashing policy takes every finding with it. A run that
-	// evaluates nothing is a run no policy can break.
+	// and nothing is evaluated. A run that evaluates nothing is a run no
+	// policy can break.
 	if conf.NoControls {
 		l.WithField("provider", provider).Info("Control evaluation disabled (--no-controls)")
-		return empty
+		return empty, nil
 	}
+	// The jobs' capabilities are part of the rules' input (input.pipeline.jobs[].capabilities):
+	// recognized once per pipeline, a per-policy evaluation and the bill reuse them.
+	capability.Annotate(pipeline, conf)
 	l.WithField("provider", provider).Info("Running Rego/OPA rule engine")
 	engine := opaengine.New()
 	skip := func(filename string, content []byte) bool {
 		return IsRegoFileBenchedForProvider(content, provider)
 	}
-	if err := engine.LoadFromFSFiltered(policies.FS, skip); err != nil {
+	if err := engine.LoadFromFSFiltered(policyFS, skip); err != nil {
 		l.WithError(err).Warn("Failed to load embedded Rego policies")
-		return empty
+		return empty, []policyFailure{{Module: "policies", Err: err}}
 	}
 	controls := conf.PlumberConfig.ControlsFor(provider)
 	ctx, cancel := context.WithTimeout(context.Background(), opaEvaluateTimeout)
 	defer cancel()
-	findings, err := engine.Evaluate(ctx, pipeline, buildEngineConfig(controls))
+	engineCfg := engineConfigFor(conf.PlumberConfig, controls, conf.GitlabURL)
+	omitUnreadMergeGates(engineCfg, pipeline)
+	engineCfg = addRunnerVerdicts(engineCfg, controls, pipeline, provider, conf.GitlabURL)
+	findings, failed, err := engine.EvaluateModules(ctx, pipeline, engineCfg)
 	if err != nil {
-		l.WithError(err).Warn("Rego/OPA engine evaluation failed")
-		return empty
+		// Nothing could run at all (nil pipeline, unbuildable input): the
+		// failure carries no controls, applyPolicyFailures records it as a
+		// whole-run reason, and every control reads not evaluated (#489).
+		l.WithError(err).Error("Rego/OPA engine evaluation failed")
+		return empty, []policyFailure{{Module: "engine", Err: err}}
 	}
-	findings = FilterFindingsByEnabledControls(findings, provider, controls, conf.ControlsFilter, conf.SkipControlsFilter)
+	skipControls := skipFilterWithMise(conf.SkipControlsFilter, conf.PlumberConfig)
+	var failures []policyFailure
+	for _, f := range failed {
+		source, _ := engine.ModuleSource(f.Module)
+		affected := activeControls(controlsDeclaredBy([]byte(source)), provider, controls, conf.ControlsFilter, skipControls)
+		if len(affected) == 0 {
+			// The failure touches no control this run evaluates (disabled,
+			// filtered out, benched, or not this provider's): the same rule
+			// that drops such a control's findings drops its failure, so a
+			// policy the user opted out of cannot withhold the score.
+			l.WithError(f.Err).WithField("policy", f.Module).Debug("Policy failed to evaluate but none of its controls is active this run")
+			continue
+		}
+		l.WithError(f.Err).WithField("policy", f.Module).Error("Policy failed to evaluate; its controls are not evaluable this run")
+		failures = append(failures, policyFailure{Module: f.Module, Err: f.Err, Controls: affected})
+	}
+	findings = FilterFindingsByEnabledControls(findings, provider, controls, conf.ControlsFilter, skipControls)
+	// A nested finding closes on the nested fix, not on the direct
+	// remediation of a reference the user cannot edit (spec section 6,
+	// maintainer review of PR 549): rewritten once here, every output
+	// reads it.
+	NestedFixMessages(findings)
 	if findings == nil {
 		findings = empty
 	}
 	l.WithField("findingCount", len(findings)).Info("Rego/OPA engine evaluation completed")
-	return findings
+	return findings, failures
 }
 
 // buildEngineConfig projects the relevant bits of the user's .plumber.yaml
 // onto a Rego-friendly map. Policies read it as `input.config.<rule>.<key>`.
 // Only the sections consumed by already-ported policies are included;
-// additional entries land with each new policy.
-func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
+// additional entries land with each new policy. gitlabURL is
+// conf.GitlabURL — only used to derive the scanned GitLab instance's host
+// for componentAuthorizedSources; callers scoped to GitHub may pass "".
+func buildEngineConfig(controls *configuration.ControlsConfig, gitlabURL string) map[string]any {
 	if controls == nil {
 		return nil
 	}
@@ -384,8 +727,8 @@ func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
 		// the Rego rule treats their absence as "require any linkage", the id as
 		// the authoritative match, and the path as a case-insensitive fallback.
 		entry := map[string]any{}
-		if c.ExpectedProjectId != nil {
-			entry["expectedProjectId"] = *c.ExpectedProjectId
+		if c.ExpectedProjectID != nil {
+			entry["expectedProjectId"] = *c.ExpectedProjectID
 		}
 		if c.ExpectedProjectPath != nil {
 			entry["expectedProjectPath"] = *c.ExpectedProjectPath
@@ -399,10 +742,17 @@ func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
 				"forbiddenTags": c.Tags,
 			}
 		}
+		// Both image rules read the digest switch and the exemptions from
+		// this one block.
+		block := map[string]any{}
 		if c.IsPinnedByDigestRequired() {
-			cfg["containerImageMustNotUseForbiddenTags"] = map[string]any{
-				"mustBePinnedByDigest": true,
-			}
+			block["mustBePinnedByDigest"] = true
+		}
+		if len(c.ExemptImages) > 0 {
+			block["exemptImages"] = c.ExemptImages
+		}
+		if len(block) > 0 {
+			cfg["containerImageMustNotUseForbiddenTags"] = block
 		}
 	}
 
@@ -412,42 +762,16 @@ func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
 		}
 	}
 
-	if c := controls.ReleaseWorkflowsMustNotRestoreUntrustedCache; c != nil {
-		entry := map[string]any{}
-		if len(c.PublishActions) > 0 {
-			entry["publishActions"] = c.PublishActions
+	if c := controls.UntrustedTriggersMustNotWriteCache; c != nil {
+		block := map[string]any{}
+		if len(c.ExemptWorkflows) > 0 {
+			block["exemptWorkflows"] = c.ExemptWorkflows
 		}
-		if len(c.CacheActions) > 0 {
-			specs := make([]map[string]any, 0, len(c.CacheActions))
-			for _, s := range c.CacheActions {
-				m := map[string]any{"action": s.Action, "mode": s.Mode}
-				if s.DisableInput != "" {
-					m["disableInput"] = s.DisableInput
-				}
-				if s.DisableValue != nil {
-					m["disableValue"] = *s.DisableValue
-				}
-				if s.EnableInput != "" {
-					m["enableInput"] = s.EnableInput
-				}
-				if s.EnableContains != "" {
-					m["enableContains"] = s.EnableContains
-				}
-				specs = append(specs, m)
-			}
-			entry["cacheActions"] = specs
+		if len(c.ExemptJobs) > 0 {
+			block["exemptJobs"] = c.ExemptJobs
 		}
-		if len(c.PublishScriptPatterns) > 0 {
-			entry["publishScriptPatterns"] = c.PublishScriptPatterns
-		}
-		if len(c.PublishScriptExcludePatterns) > 0 {
-			entry["publishScriptExcludePatterns"] = c.PublishScriptExcludePatterns
-		}
-		if len(c.AllowedJobs) > 0 {
-			entry["allowedJobs"] = c.AllowedJobs
-		}
-		if len(entry) > 0 {
-			cfg["cachePoisoning"] = entry
+		if len(block) > 0 {
+			cfg["untrustedTriggersMustNotWriteCache"] = block
 		}
 	}
 
@@ -495,12 +819,37 @@ func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
 		cfg["branchMustBeProtected"] = entry
 	}
 
+	if c := controls.TagMustBeProtected; c != nil {
+		cfg["tagMustBeProtected"] = map[string]any{
+			"namePatterns":              c.EffectiveNamePatterns(),
+			"requireCreationRestricted": c.IsCreationRestrictionRequired(),
+		}
+	}
+
 	if c := controls.MergeRequestApprovalRulesMustRequireMinimumApprovals; c != nil {
 		entry := map[string]any{}
 		if c.MinimumRequiredApprovals != nil {
 			entry["minimumRequiredApprovals"] = *c.MinimumRequiredApprovals
 		}
 		cfg["mergeRequestApprovalRulesMustRequireMinimumApprovals"] = entry
+	}
+
+	if c := controls.NumberOfProjectMembersMustRespectQuota; c != nil {
+		entry := map[string]any{}
+		setInt := func(key string, v *int) {
+			if v != nil {
+				entry[key] = *v
+			}
+		}
+		setInt("ownerMin", c.OwnerMin)
+		setInt("ownerMax", c.OwnerMax)
+		setInt("maintainerMin", c.MaintainerMin)
+		setInt("maintainerMax", c.MaintainerMax)
+		setInt("developerMin", c.DeveloperMin)
+		setInt("developerMax", c.DeveloperMax)
+		setInt("totalMin", c.TotalMin)
+		setInt("totalMax", c.TotalMax)
+		cfg["numberOfProjectMembersMustRespectQuota"] = entry
 	}
 
 	if c := controls.MergeRequestApprovalSettingsMustBeCompliant; c != nil {
@@ -555,17 +904,22 @@ func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
 		if c.RemoveSourceBranchAfterMerge != nil {
 			entry["removeSourceBranchAfterMerge"] = *c.RemoveSourceBranchAfterMerge
 		}
+		if c.PipelinesMustSucceed != nil {
+			entry["pipelinesMustSucceed"] = *c.PipelinesMustSucceed
+		}
+		if c.AllThreadsMustBeResolved != nil {
+			entry["allThreadsMustBeResolved"] = *c.AllThreadsMustBeResolved
+		}
 		cfg["mergeRequestSettingsMustBeCompliant"] = entry
 	}
 
 	if c := controls.IncludesMustNotUseForbiddenVersions; c != nil {
-		defaultForbidden := false
-		if c.DefaultBranchIsForbiddenVersion != nil {
-			defaultForbidden = *c.DefaultBranchIsForbiddenVersion
-		}
+		// The EFFECTIVE value, not the raw pointer: unset means true
+		// (ruling R6 of the 2026-09-22 issues-page review), and the rule
+		// reads an absent key the same way.
 		cfg["includesForbiddenVersions"] = map[string]any{
 			"forbiddenVersions":               c.ForbiddenVersions,
-			"defaultBranchIsForbiddenVersion": defaultForbidden,
+			"defaultBranchIsForbiddenVersion": c.IsDefaultBranchForbidden(),
 		}
 	}
 
@@ -600,6 +954,70 @@ func buildEngineConfig(controls *configuration.ControlsConfig) map[string]any {
 				"requiredGroups": toAnyGroups(groups),
 			}
 		}
+	}
+
+	// componentAuthorizedSources: no environment-variable resolution.
+	// Trust is either an explicit trustedComponents allowlist pattern, or
+	// derived dynamically from the scanned project's own namespace/instance
+	// via trustSameGroupComponents / trustSameInstanceComponents — modeled
+	// on githubActionMustComeFromAuthorizedSources's trustSameOrgActions,
+	// which reads input.pipeline.projectPath instead of trusting Plumber's
+	// own process environment.
+	if c := controls.ComponentMustComeFromAuthorizedSources; c != nil && c.IsEnabled() {
+		trustSameGroup := true
+		if c.TrustSameGroupComponents != nil {
+			trustSameGroup = *c.TrustSameGroupComponents
+		}
+
+		trustSameInstance := true
+		if c.TrustSameInstanceComponents != nil {
+			trustSameInstance = *c.TrustSameInstanceComponents
+		}
+
+		if isGitlabSaaS(gitlabURL) {
+			trustSameInstance = false
+		}
+
+		// trustGitlabOfficialComponents defaults to true: GitLab's own
+		// curated catalog (gitlab.com/components/*, gitlab.com/gitlab-org/*)
+		// is the most common legitimate component source on gitlab.com,
+		// like trustGithubOfficialActions for actions/* and github/*.
+		trustOfficial := true
+		if c.TrustGitlabOfficialComponents != nil {
+			trustOfficial = *c.TrustGitlabOfficialComponents
+		}
+
+		entry := map[string]any{
+			"trustSameGroupComponents":      trustSameGroup,
+			"trustSameInstanceComponents":   trustSameInstance,
+			"trustGitlabOfficialComponents": trustOfficial,
+			"instanceHost":                  gitlabInstanceHost(gitlabURL),
+		}
+		if len(c.TrustedComponents) > 0 {
+			entry["trustedComponents"] = c.TrustedComponents
+		}
+		cfg["componentAuthorizedSources"] = entry
+	}
+
+	// functionAuthorizedSources: same dynamic same-namespace model as
+	// componentAuthorizedSources — same-group trust is host-bound. A ref
+	// may name the instance's web host (deprecated git form, projected
+	// here) or its container registry host (OCI form, the supported one),
+	// which travels on the pipeline as input.pipeline.registryHost (see
+	// applyGitLabRegistryHost).
+	if c := controls.FunctionMustComeFromAuthorizedSources; c != nil && c.IsEnabled() {
+		trustSameGroup := true
+		if c.TrustSameGroupFunctions != nil {
+			trustSameGroup = *c.TrustSameGroupFunctions
+		}
+		entry := map[string]any{
+			"trustSameGroupFunctions": trustSameGroup,
+			"instanceHost":            gitlabInstanceHost(gitlabURL),
+		}
+		if len(c.TrustedFunctions) > 0 {
+			entry["trustedFunctions"] = c.TrustedFunctions
+		}
+		cfg["functionAuthorizedSources"] = entry
 	}
 
 	if c := controls.ActionsMustBePinnedByCommitSha; c != nil && c.IsEnabled() {
@@ -664,6 +1082,24 @@ func toAnyGroups(groups [][]string) []any {
 	return out
 }
 
+// gitlabInstanceHost strips the scheme (and any trailing slash) from a
+// GitLab base URL and lowercases it, e.g. "https://GitLab.com/" ->
+// "gitlab.com". Hostnames are case-insensitive.
+func gitlabInstanceHost(gitlabURL string) string {
+	host := gitlabURL
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "/"))
+}
+
+// isGitlabSaaS reports whether gitlabURL points at gitlab.com, the
+// multi-tenant SaaS instance — as opposed to a self-hosted instance,
+// which is already inside the scanning org's trust boundary.
+func isGitlabSaaS(gitlabURL string) bool {
+	return gitlabInstanceHost(gitlabURL) == "gitlab.com"
+}
+
 // RunAnalysis executes the complete pipeline analysis for a GitLab project
 func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	l := l.WithFields(logrus.Fields{
@@ -680,7 +1116,7 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	///////////////////////
 	// Fetch Project Info from GitLab
 	///////////////////////
-	reportProgress(conf, 1, analysisStepCount, "Fetching project information")
+	reportProgress(conf, 1, "Fetching project information")
 	var project *gitlab.Project
 	identityFromEnvironment := false
 	// In platform mode the project's identity comes from the environment
@@ -708,6 +1144,7 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 				l.WithError(err).Warn("Project information fetch failed (network); reporting incomplete data")
 				markDegraded(result, "project information could not be fetched (network or timeout)")
 				result.CiValid = false
+				markPackageManagersGap(result, conf.PlumberConfig)
 				return result, nil
 			}
 			l.WithError(err).Error("Failed to fetch project from GitLab")
@@ -719,12 +1156,12 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	}
 
 	// Update result with project info
-	result.ProjectID = project.IdOnPlatform
+	result.ProjectID = project.IDOnPlatform
 	result.DefaultBranch = project.DefaultBranch
 	result.HeadCommitSha = project.LatestHeadCommitSha
 
 	l.WithFields(logrus.Fields{
-		"projectID":     project.IdOnPlatform,
+		"projectID":     project.IDOnPlatform,
 		"projectName":   project.Name,
 		"defaultBranch": project.DefaultBranch,
 		"ciConfigPath":  project.CiConfPath,
@@ -811,10 +1248,7 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	// taken when the checkout genuinely holds the analyzed ref
 	// (CheckoutIsAtRef): a working tree at a different branch parses just as
 	// cleanly and would be silently wrong.
-	useCheckoutInPlatformMode := conf.PlatformRun.Engaged() &&
-		conf.CheckoutIsAnalyzedProject &&
-		gitlab.CheckoutIsAtRef(conf.Branch)
-	if useCheckoutInPlatformMode || (conf.Branch == "" && conf.IsLocalProject) {
+	if gitlabCheckoutIsAnalyzed(conf) {
 		localCIPath, cErr := gitlab.ResolveWithinRepo(conf.GitRepoRoot, project.CiConfPath)
 		if cErr != nil {
 			l.WithFields(logrus.Fields{
@@ -855,7 +1289,7 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	///////////////////////
 
 	// 1. Run Pipeline Origin data collection
-	reportProgress(conf, 2, analysisStepCount, "Collecting pipeline origins")
+	reportProgress(conf, 2, "Collecting pipeline origins")
 	l.Info("Running Pipeline Origin data collection")
 	originDC := &gitlab.GitlabPipelineOriginDataCollection{}
 	pipelineOriginData, pipelineOriginMetrics, err := originDC.Run(projectInfo, conf.GitlabToken, conf)
@@ -866,6 +1300,7 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 			l.WithError(err).Warn("Pipeline Origin data collection failed (network); reporting incomplete data")
 			markDegraded(result, "pipeline configuration could not be fetched (network or timeout)")
 			result.CiValid = false
+			markPackageManagersGap(result, conf.PlumberConfig)
 			return result, nil
 		}
 		l.WithError(err).Error("Pipeline Origin data collection failed")
@@ -876,6 +1311,13 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 
 	result.CiValid = pipelineOriginData.CiValid
 	result.CiMissing = pipelineOriginData.CiMissing
+
+	// Record the CI configuration this run evaluated (#443): the resolved
+	// merged pipeline every finding came from, under its ci_config_path.
+	// JSON-report only (the field is read only by the report builder).
+	if pipelineOriginData.MergedResponse != nil {
+		result.AnalyzedCIConfig = gitlabAnalyzedCIConfig(project.CiConfPath, pipelineOriginData.MergedResponse.CiConfig.MergedYaml)
+	}
 
 	// An include that failed to resolve drops its jobs from the merged
 	// pipeline, so the analysis ran on a partial config. Flag degraded (the
@@ -931,16 +1373,48 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 		}
 	}
 
+	// Project members (ISSUE-507): read from the platform snapshot's members
+	// lane when it is served, from GitLab with the run's own token otherwise.
+	// Never with a job token in platform mode: members/all refuses it, and
+	// the lane exists so the run does not have to ask.
+	//
+	// Collected HERE, before the early returns below, because the control
+	// reads the member listing and never the CI file: a project with no valid
+	// .gitlab-ci.yml (a limited analysis) must still get its verdict.
+	var membersData *gitlab.GitlabMembersAnalysisData
+	if anyCollectionConfig(conf, projectMemberQuotaControlEnabled) {
+		result.markLaneCollected(laneGitLabMembers)
+		if fromSnapshot, served := gitlab.MembersFromSnapshot(conf.PlatformRun); served {
+			membersData = fromSnapshot
+		} else if !conf.PlatformRun.Engaged() && anyCollectionConfig(conf, projectMemberQuotaHasBound) {
+			var mErr error
+			membersData, mErr = gitlab.CollectProjectMembers(projectInfo, conf.GitlabToken, conf)
+			// Every unknown outcome (a hard error, a 403/404 folded into
+			// Known=false with no error, or the page cap) leaves the counts
+			// unreadable: say why rather than a bare error status. Only a
+			// network failure additionally degrades a complete run.
+			if mErr != nil || (membersData != nil && !membersData.Known) {
+				result.MarkNotEvaluable(controlProjectMemberQuota, ReasonCollectionFailed)
+			}
+			if mErr != nil && isNetworkError(mErr) {
+				markDegraded(result, degradedReasonMembersPrefix+" (network or timeout)")
+			}
+		}
+	}
+
 	// If limited analysis (CI invalid or missing), return early
 	// Note: when using local CI config, errors are returned directly by the
-	// collector (hard fail) and won't reach this point.
+	// collector (hard fail) and won't reach this point. The mise files were
+	// not read either: mise-en-place reports not evaluated, never passed.
 	if pipelineOriginData.LimitedAnalysis {
-		l.Info("Limited analysis due to CI configuration issues")
+		l.Info("Limited analysis due to CI configuration errors")
+		attachMemberQuotaOnly(l, conf, project, membersData, result)
+		markPackageManagersGap(result, conf.PlumberConfig)
 		return result, nil
 	}
 
 	// 2. Run Pipeline Image data collection
-	reportProgress(conf, 3, analysisStepCount, "Collecting pipeline images")
+	reportProgress(conf, 3, "Collecting pipeline images")
 	l.Info("Running Pipeline Image data collection")
 	imageDC := &gitlab.GitlabPipelineImageDataCollection{}
 	pipelineImageData, pipelineImageMetrics, err := imageDC.Run(projectInfo, conf.GitlabToken, conf, pipelineOriginData)
@@ -952,6 +1426,8 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 			l.WithError(err).Warn("Pipeline Image data collection failed (network); reporting incomplete data")
 			markDegraded(result, "pipeline image/variable data could not be fetched (network or timeout)")
 			result.CiValid = false
+			attachMemberQuotaOnly(l, conf, project, membersData, result)
+			markPackageManagersGap(result, conf.PlumberConfig)
 			return result, nil
 		}
 		l.WithError(err).Error("Pipeline Image data collection failed")
@@ -978,9 +1454,13 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	// project, so a project scanned once per .plumber.yaml would pay for
 	// them once per config file. The platform collects them on its own
 	// schedule and the runner reads the result.
+	//
+	// In platform mode the decision to fetch is the union of the resolved
+	// policies' configurations, not this run's own file (row 62).
 	var protectionData *gitlab.GitlabProtectionAnalysisData
-	if protectionDataNeeded(conf) {
-		reportProgress(conf, 9, analysisStepCount, "Checking branch protection")
+	if anyCollectionConfig(conf, protectionDataNeeded) {
+		result.markLaneCollected(laneGitLabProtection)
+		reportProgress(conf, 9, "Checking branch protection")
 		if fromSnapshot, served := gitlab.ProtectionFromSnapshot(conf.PlatformRun); served {
 			protectionData = fromSnapshot
 		} else {
@@ -1008,8 +1488,9 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	// platform serves — and is why this lane can move without the snapshot
 	// ever holding a secret.
 	var variablesData *gitlab.GitlabVariablesAnalysisData
-	if cicdVariableControlEnabled(conf) {
-		reportProgress(conf, 10, analysisStepCount, "Checking CI/CD variables")
+	if anyCollectionConfig(conf, cicdVariableControlEnabled) {
+		result.markLaneCollected(laneGitLabVariables)
+		reportProgress(conf, 10, "Checking CI/CD variables")
 		if fromSnapshot, served := gitlab.VariablesFromSnapshot(conf.PlatformRun); served {
 			variablesData = fromSnapshot
 		} else {
@@ -1032,29 +1513,56 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	// that cannot list branches aborts that collection before the read is ever
 	// reached, leaving the control not-evaluable on a linkage it could have read.
 	//
-	// In platform mode it is not read at all. The snapshot contract carries
-	// no lane for it and a CI job token cannot reach GraphQL, so the call
-	// could only ever fail; control/lanes.go already reports the control
-	// lane_not_served, and making the request anyway would spend a
-	// privileged credential on an answer the run has already decided it
-	// cannot use.
+	// In platform mode it comes from the snapshot's security_policy_project
+	// lane, which the platform has served since 2026-08-27. GraphQL is
+	// never queried there, in either direction: a served lane makes the
+	// request unnecessary, and an absent or degraded one makes it
+	// pointless, because a CI job token cannot read that field at all. The
+	// control then reports not_evaluable over a nil collection rather than
+	// spending a privileged credential on an answer the run cannot use.
 	var securityPolicyData *gitlab.SecurityPolicyData
-	if securityPolicyControlEnabled(conf) && !conf.PlatformRun.Engaged() {
-		var spErr error
-		securityPolicyData, spErr = gitlab.CollectSecurityPolicy(conf.ProjectPath, conf.GitlabToken, conf.GitlabURL, conf)
-		if spErr != nil && isNetworkError(spErr) {
-			// A transient network failure must not read as a clean pass: degrade
-			// the run (exit 3) the way the variables and branch collectors do. A
-			// permission failure is NOT network, so it stays a plain
-			// not-evaluable via Known=false without failing a complete run.
-			markDegraded(result, degradedReasonSecurityPolicyPrefix+" (network or timeout)")
+	if anyCollectionConfig(conf, securityPolicyControlEnabled) {
+		result.markLaneCollected(laneGitLabSecurityPolicy)
+		if fromSnapshot, served := gitlab.SecurityPolicyFromSnapshot(conf.PlatformRun); served {
+			securityPolicyData = fromSnapshot
+		} else if !conf.PlatformRun.Engaged() {
+			var spErr error
+			securityPolicyData, spErr = gitlab.CollectSecurityPolicy(conf.ProjectPath, conf.GitlabToken, conf.GitlabURL, conf)
+			if spErr != nil && isNetworkError(spErr) {
+				// A transient network failure must not read as a clean pass: degrade
+				// the run (exit 3) the way the variables and branch collectors do. A
+				// permission failure is NOT network, so it stays a plain
+				// not-evaluable via Known=false without failing a complete run.
+				markDegraded(result, degradedReasonSecurityPolicyPrefix+" (network or timeout)")
+			}
 		}
 	}
+
+	// Tag protection (ISSUE-510) is read on its own, outside the protection
+	// collection, for the same reason as the security-policy linkage: a
+	// failure there must not cost the branch and approval controls their
+	// data, nor theirs this one. Platform mode reads the snapshot's
+	// tag_protection lane and never fetches it (a CI job token holds no
+	// rights to it either): a platform that predates the lane makes the
+	// control report lane_not_served, a failed collection
+	// snapshot_lane_degraded (snapshotLaneControls).
+	tagData := collectGitLabTagProtection(l, conf, result)
+
+	// Project members: read from the platform snapshot's members lane when it
+	// is served, from GitLab with the run's own token otherwise. Never with a
+	// job token in platform mode: members/all refuses it, and the lane exists
+	// so the run does not have to ask.
+	// Project members: collected earlier in the run (membersData, above the
+	// limited-analysis returns), because the control reads no CI file.
 
 	// Rego/OPA rule engine evaluation — the single authoritative
 	// compliance path (the legacy Go controls were retired in
 	// docs/REFACTOR_MULTI_PROVIDER.md §8 Phase A).
-	result.Findings = runRegoEngine(l, conf, project, pipelineOriginData, pipelineImageData, protectionData, variablesData, securityPolicyData, result)
+	findings, err := runRegoEngine(l, conf, project, pipelineOriginData, pipelineImageData, protectionData, variablesData, securityPolicyData, tagData, membersData, result)
+	if err != nil {
+		return nil, err
+	}
+	result.Findings = findings
 	result.ProtectionData = protectionData
 	// An approval-rule control that ran but saw zero rules is the ambiguous
 	// GitLab-Free-vs-premium-with-no-rules case (the approvals API 200-empties
@@ -1074,8 +1582,12 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	// field unavailable): the collector leaves SecurityPolicyKnown false, so
 	// StatusFor reports error rather than a false pass. When it WAS read but
 	// nothing is linked, surface the conditional Ultimate tier caveat.
+	result.SecurityPolicyData = securityPolicyData
 	result.SecurityPolicyEvaluable = securityPolicyData != nil && securityPolicyData.Known
 	result.SecurityPolicyTierCaveat = securityPolicyTierCaveatApplies(conf, securityPolicyData)
+	// ISSUE-507 is not-evaluable when the member counts are unknown (never
+	// collected, 403/404, page cap, degraded lane): StatusFor reads MembersData.
+	result.MembersData = membersData
 
 	// Platform mode reads the merged configuration from the platform rather
 	// than resolving it through an API the runner has no rights to. Record
@@ -1089,10 +1601,19 @@ func RunAnalysis(conf *configuration.Configuration) (*AnalysisResult, error) {
 	// Likewise unconditional: these are checks this run makes itself, and a
 	// standalone run that could not complete one was reporting a pass on it.
 	MarkOwnCollectionGaps(result, GitLabControls(conf.PlumberConfig))
+	markTagProtectionGap(result, GitLabControls(conf.PlumberConfig))
+	// Runs after the findings above exist: the mark depends on whether the
+	// control reports a deviation.
+	markMergeGatesGap(result, conf)
+	markPackageManagersGap(result, conf.PlumberConfig)
 
 	markPlatformLaneGaps(result, conf)
 
-	reportProgress(conf, analysisStepCount, analysisStepCount, "Analysis complete")
+	// An enabled control asserting nothing until its substantive fields are set is not a clean
+	// pass either (#459): it is not_evaluable, config_required, same as any other lane gap.
+	MarkUnconfiguredControls(result, GitLabControls(conf.PlumberConfig), conf.PlumberConfig, configuration.ProviderGitLab)
+
+	reportProgress(conf, analysisStepCount, "Analysis complete")
 
 	l.WithFields(logrus.Fields{
 		"ciValid":   result.CiValid,

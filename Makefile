@@ -33,8 +33,12 @@ lint:
 # finding/identity is exempt: it publishes the finding-identity recipe for
 # consumers outside this module (getplumber/plumber #403), so reachability
 # from our own main says nothing about whether its API is used. Its surface
-# is pinned by finding/identity/identity_test.go instead. Keep the exemption
-# to that one package.
+# is pinned by finding/identity/identity_test.go instead.
+#
+# internal/testsupport is exempt because only tests import it (the shared
+# YAML-to-IR readers of the rule, situation and corpus tests): deadcode does
+# not load test files, so from main it is unreachable by construction. Keep
+# the exemptions to these two.
 #
 # The analyzer runs on its own line, under set -e, and only its output is
 # filtered. Piping it straight into `grep -v ... || true` would make a broken
@@ -44,16 +48,16 @@ lint:
 # failure and report success with the safety net switched off.
 deadcode:
 	@set -e; \
-	raw=$$(go run golang.org/x/tools/cmd/deadcode@09747cdf594a7924dcecb506312be3bd6e437962 ./...); \
-	out=$$(printf '%s\n' "$$raw" | grep -v '^finding/identity/' | grep -v 'unreachable func: ControlsCatalog' || true); \
+	raw=$$(go run golang.org/x/tools/cmd/deadcode@611c7a41af35fc968bbb59e3b70933d90a04624c ./...); \
+	out=$$(printf '%s\n' "$$raw" | grep -v '^finding/identity/' | grep -v '^internal/testsupport/' | grep -v 'unreachable func: ControlsCatalog' || true); \
 	if [ -n "$$out" ]; then echo "$$out"; echo "deadcode: unreachable functions found"; exit 1; fi
 
 # Vulnerability scan. First run mirrors CI (reachability: what our code can
 # actually reach). Second run is module-level — matches OpenSSF Scorecard /
 # osv-scanner, catching vulnerable dependency versions even when unreachable.
 vuln:
-	go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
-	go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -scan module
+	go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+	go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -scan module
 
 # Clean build artifacts
 clean:

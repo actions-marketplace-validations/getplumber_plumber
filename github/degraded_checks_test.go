@@ -1,6 +1,7 @@
 package github
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -10,9 +11,12 @@ import (
 	"github.com/getplumber/plumber/internal/ir"
 )
 
-// stubbedMetadataClient returns a client whose REST calls are answered by
-// respond. TestMain disables the API package-wide, so the instance is
-// re-enabled here the way the other enrichment tests do.
+// stubbedMetadataClient returns a client whose REST calls (the definition
+// reads, and the GitHub Enterprise Server lookups) are answered by
+// respond. It has no GraphQL client, so its metadata lookups fail rather
+// than reach GitHub; worldClient serves those. TestMain disables the API
+// package-wide, so the instance is re-enabled here the way the other
+// enrichment tests do.
 func stubbedMetadataClient(t *testing.T, respond func(*http.Request) (string, int)) *GitHubMetadataClient {
 	t.Helper()
 	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -31,6 +35,7 @@ func stubbedMetadataClient(t *testing.T, respond func(*http.Request) (string, in
 		t.Fatalf("new rest client: %v", err)
 	}
 	client.rest = rest
+	client.gql = nil // no live GraphQL query from a test
 	return client
 }
 
@@ -44,24 +49,15 @@ func pipelineWithOneAction(uses string) *ir.NormalizedPipeline {
 // TestAdvisoryLookupFailureIsNotACleanBillOfHealth covers the silent pass on
 // the one control whose entire purpose is knowing about published CVEs.
 //
-// A 403 secondary rate limit on /advisories left an empty result cached and
+// A rate limit on the advisory lookup left an empty result cached and
 // served as an answer, so every action from that repo reported clean on
 // ISSUE-703. Nothing logged, nothing warned: the check simply did not happen
 // and the report said it passed.
 func TestAdvisoryLookupFailureIsNotACleanBillOfHealth(t *testing.T) {
-	client := stubbedMetadataClient(t, func(r *http.Request) (string, int) {
-		p := r.URL.Path
-		switch {
-		case strings.HasPrefix(p, "/advisories"):
-			// The failure under test.
-			return `{"message":"API rate limit exceeded"}`, http.StatusForbidden
-		case strings.Count(p, "/") == 3 && strings.HasPrefix(p, "/repos/"):
-			return `{"archived":false,"stargazers_count":900}`, http.StatusOK
-		case strings.Contains(p, "/releases"):
-			return `[]`, http.StatusOK
-		}
-		return `{}`, http.StatusNotFound
-	})
+	client, _, _ := worldClient(t, map[string]*fakeRepo{"actions/checkout": {
+		info:        repoCacheEntry{stars: 900},
+		advisoryErr: errors.New("API rate limit exceeded"),
+	}})
 
 	pipeline := pipelineWithOneAction("actions/checkout@v4")
 	enrichActionsWithClient(pipeline, client, false, nil)
@@ -101,18 +97,7 @@ func TestUnavailableMetadataClientWarnsRatherThanPassing(t *testing.T) {
 // lookup that genuinely succeeded and found nothing must stay silent, or the
 // warning channel becomes noise and gets ignored.
 func TestAvailableClientWithCleanAdvisoriesDoesNotWarn(t *testing.T) {
-	client := stubbedMetadataClient(t, func(r *http.Request) (string, int) {
-		p := r.URL.Path
-		switch {
-		case strings.HasPrefix(p, "/advisories"):
-			return `[]`, http.StatusOK
-		case strings.Count(p, "/") == 3 && strings.HasPrefix(p, "/repos/"):
-			return `{"archived":false,"stargazers_count":900}`, http.StatusOK
-		case strings.Contains(p, "/releases"):
-			return `[]`, http.StatusOK
-		}
-		return `{}`, http.StatusNotFound
-	})
+	client, _, _ := worldClient(t, map[string]*fakeRepo{"actions/checkout": {info: repoCacheEntry{stars: 900}}})
 
 	pipeline := pipelineWithOneAction("actions/checkout@v4")
 	enrichActionsWithClient(pipeline, client, false, nil)
@@ -131,19 +116,7 @@ func TestAvailableClientWithCleanAdvisoriesDoesNotWarn(t *testing.T) {
 // action nobody could look at. The rule fires only on archived==true, so no
 // Rego guard can catch this; the collector has to say so.
 func TestUnreadableRepoDoesNotReportNotArchived(t *testing.T) {
-	client := stubbedMetadataClient(t, func(r *http.Request) (string, int) {
-		p := r.URL.Path
-		switch {
-		case strings.Count(p, "/") == 3 && strings.HasPrefix(p, "/repos/"):
-			// The failure under test: the repo object is unreadable.
-			return `{"message":"Must have admin rights"}`, http.StatusForbidden
-		case strings.HasPrefix(p, "/advisories"):
-			return `[]`, http.StatusOK
-		case strings.Contains(p, "/releases"):
-			return `[]`, http.StatusOK
-		}
-		return `{}`, http.StatusNotFound
-	})
+	client, _, _ := worldClient(t, map[string]*fakeRepo{"actions/checkout": {unreadable: errors.New("Resource not accessible by integration")}})
 
 	pipeline := pipelineWithOneAction("actions/checkout@v4")
 	enrichActionsWithClient(pipeline, client, false, nil)
@@ -157,23 +130,51 @@ func TestUnreadableRepoDoesNotReportNotArchived(t *testing.T) {
 // TestReadableRepoDoesNotWarnAboutArchived is the negative case: a repo that
 // was read must not produce the warning, or it becomes noise.
 func TestReadableRepoDoesNotWarnAboutArchived(t *testing.T) {
-	client := stubbedMetadataClient(t, func(r *http.Request) (string, int) {
-		p := r.URL.Path
-		switch {
-		case strings.Count(p, "/") == 3 && strings.HasPrefix(p, "/repos/"):
-			return `{"archived":false,"stargazers_count":900}`, http.StatusOK
-		case strings.HasPrefix(p, "/advisories"):
-			return `[]`, http.StatusOK
-		case strings.Contains(p, "/releases"):
-			return `[]`, http.StatusOK
-		}
-		return `{}`, http.StatusNotFound
-	})
+	client, _, _ := worldClient(t, map[string]*fakeRepo{"actions/checkout": {info: repoCacheEntry{stars: 900}}})
 
 	pipeline := pipelineWithOneAction("actions/checkout@v4")
 	enrichActionsWithClient(pipeline, client, false, nil)
 
 	if strings.Contains(strings.Join(pipeline.AdvisoryWarnings, " | "), "archived-repo check was skipped") {
 		t.Errorf("a repo that was read must not warn, got %q", pipeline.AdvisoryWarnings)
+	}
+}
+
+// TestNestedResolutionWarningsSurviveEnrichActions pins the review of PR
+// 549: github_workflows.go:362 changed from an assignment to an append so
+// that the warnings resolveNestedActions writes into
+// pipeline.AdvisoryWarnings (here, the callee job id outside the GitHub
+// job-id grammar, skipped and named) are not overwritten once enrichActions
+// also runs and appends its own DegradedChecks() warning. A regression back
+// to assignment would drop the nested-resolution warning silently, with the
+// rest of the suite staying green because the nested tests never run
+// enrichActions and the enrichment tests never pre-populate
+// AdvisoryWarnings.
+func TestNestedResolutionWarningsSurviveEnrichActions(t *testing.T) {
+	stub := newStub(map[string]string{
+		"acme/shared@v1:.github/workflows/x.yml": "on:\n  workflow_call:\njobs:\n  ok:\n    runs-on: x\n    steps:\n      - uses: actions/checkout@v4\n  a/b:\n    runs-on: x\n",
+	})
+	caller := ir.Job{Name: "ci/call", ReusableWorkflowUses: "acme/shared/.github/workflows/x.yml@v1"}
+	p := resolveWith(t, stub, nestedScope{}, caller)
+
+	before := strings.Join(p.AdvisoryWarnings, " | ")
+	if !strings.Contains(before, `"a/b"`) {
+		t.Fatalf("resolveNestedActions must warn about the skipped job id before enrichment runs, got %q", p.AdvisoryWarnings)
+	}
+
+	// The DegradedChecks() entry under test: enrichActions must append its
+	// own warning, not overwrite the nested one.
+	client, _, _ := worldClient(t, map[string]*fakeRepo{"actions/checkout": {
+		info:        repoCacheEntry{stars: 900},
+		advisoryErr: errors.New("API rate limit exceeded"),
+	}})
+	enrichActionsWithClient(p, client, false, nil)
+
+	joined := strings.Join(p.AdvisoryWarnings, " | ")
+	if !strings.Contains(joined, `"a/b"`) {
+		t.Fatalf("the nested-resolution warning did not survive enrichActions, got %q", p.AdvisoryWarnings)
+	}
+	if !strings.Contains(joined, "actions/checkout") {
+		t.Fatalf("the enrichment warning is missing, got %q", p.AdvisoryWarnings)
 	}
 }

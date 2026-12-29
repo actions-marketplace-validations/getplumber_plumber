@@ -161,9 +161,18 @@ func buildGLSAST(findings []opaengine.Finding, provider string) glsastReport {
 		if f.Code == "" {
 			continue
 		}
+		// Same gate as buildSARIF (cmd/sarif.go): a finding carrying
+		// Data["baseSeverity"] was annotated by AnnotateFindingsV4 under
+		// scoring-v4, and f.Severity now holds the contextual value, which
+		// wins. Without that key (v3, or a v4 request that fell back to
+		// v3), the codes registry is the source of truth exactly as before,
+		// so the report stays byte-identical to pre-v4 output.
 		severity := f.Severity
 		if info := control.LookupCode(control.ErrorCode(f.Code)); info != nil {
 			severity = string(info.Severity)
+		}
+		if _, ok := f.Data["baseSeverity"]; ok {
+			severity = f.Severity
 		}
 		v := glsastVuln{
 			ID:          glsastID(f),
@@ -192,13 +201,30 @@ func buildGLSAST(findings []opaengine.Finding, provider string) glsastReport {
 			title := info.TitleFor(provider)
 			v.Name = title
 			v.Description = info.DescriptionFor(provider)
-			v.Solution = info.Remediation
+			// A nested finding's solution is its code's nested remediation,
+			// the one its message and fix read (spec section 6, maintainer
+			// review of PR 549): the direct one asks to edit a reference the
+			// user cannot edit.
+			v.Solution = info.RemediationFor(control.NestedRemediationApplies(reasonsArrayToStrings(f.Data["via"])))
 			v.Identifiers[0].Name = "Plumber " + f.Code + ": " + title
 			v.Identifiers[0].URL = info.DocURL
 			v.Identifiers = append(v.Identifiers, glsastIdentifier{
 				Type:  "plumber_control",
 				Name:  info.ControlName,
 				Value: info.ControlName,
+			})
+		}
+		// The policies that reported this finding (platform mode, spec s5).
+		// The GitLab schema has no free-form per-vulnerability bag, but
+		// `identifiers` is an open list (it already carries the fingerprint
+		// and the control), so each policy rides there as its own entry. The
+		// PRIMARY identifier is the issue code and stays first: GitLab dedups
+		// vulnerabilities on it, so a policy must never displace it.
+		for _, name := range f.Policies {
+			v.Identifiers = append(v.Identifiers, glsastIdentifier{
+				Type:  "plumber_policy",
+				Name:  "Plumber policy " + name,
+				Value: name,
 			})
 		}
 		// GitLab's Vulnerability Report UI does not render the deprecated
@@ -210,6 +236,17 @@ func buildGLSAST(findings []opaengine.Finding, provider string) glsastReport {
 				v.Description = v.Description + "\n\nFinding: " + f.Message
 			} else {
 				v.Description = f.Message
+			}
+		}
+		// Under scoring-v4 an anchor finding carries its path's sentence
+		// (Data["explanation"], written by AnnotateFindingsV4 alone), and
+		// spec section 4 appends it here as SARIF appends it to the
+		// message. Absent under v3, so a v3 report is unchanged.
+		if expl, ok := f.Data["explanation"].(string); ok && expl != "" {
+			if v.Description != "" {
+				v.Description += "\n\n" + expl
+			} else {
+				v.Description = expl
 			}
 		}
 		vulns = append(vulns, v)

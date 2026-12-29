@@ -14,6 +14,7 @@ import (
 	"github.com/getplumber/plumber/configuration"
 	defaultconfig "github.com/getplumber/plumber/defaultConfig"
 	"github.com/getplumber/plumber/internal/ir"
+	"github.com/getplumber/plumber/utils"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -32,14 +33,17 @@ const (
 	catVariables   = "Variable security (settings variables, debug trace, unsafe expansion)"
 
 	// GitLab-applicable composition checks (existing).
-	compHardcoded    = "Disallow hardcoded jobs (use includes/components)"
-	compUpToDate     = "Require catalog includes to be up to date"
-	compForbidden    = "Forbid mutable include refs (latest, main, HEAD, …)"
-	compRefCollision = "Flag include refs that resolve to both a tag and a branch"
-	compSecurity     = "Detect weakened security scanning jobs"
-	compScripts      = "Detect unverified script execution (curl|bash, base64|bash, |sh, …)"
-	compJobVars      = "Detect sensitive variables overridden in pipeline YAML"
-	compDinD         = "Detect Docker-in-Docker (dind) usage"
+	compHardcoded            = "Disallow hardcoded jobs (use includes/components)"
+	compUpToDate             = "Require catalog includes to be up to date"
+	compForbidden            = "Forbid mutable include refs (latest, main, HEAD, …)"
+	compRefCollision         = "Flag include refs that resolve to both a tag and a branch"
+	compAuthorizedComponents = "Restrict CI/CD components to authorized sources"
+	compAuthorizedFunctions  = "Restrict GitLab Functions to authorized sources"
+	compSecurity             = "Detect weakened security scanning jobs"
+	compScripts              = "Detect unverified script execution (curl|bash, base64|bash, |sh, …)"
+	compJobVars              = "Detect sensitive variables overridden in pipeline YAML"
+	compDinD                 = "Detect Docker-in-Docker (dind) usage"
+	compPackageManagers      = "Require committed package manager lockfiles with checksums and pinned versions (mise)"
 
 	// GitHub-applicable composition checks (new). The cross-provider ones
 	// (security jobs, DinD) reuse compSecurity / compDinD above.
@@ -49,6 +53,7 @@ const (
 	compPRTargetHead       = "Forbid pull_request_target workflows that check out the PR head"
 	compCheckoutPersist    = "Forbid actions/checkout that persists the GITHUB_TOKEN (persist-credentials: false)"
 	compDeclarePermissions = "Require workflows to declare an explicit permissions: block"
+	compWorkflowValid      = "Require every workflow file to be valid"
 	compReusableSecrets    = "Forbid reusable-workflow calls using secrets: inherit"
 	compOverprovSecrets    = "Forbid exporting the entire secrets context (toJson(secrets))"
 	compTemplateInjection  = "Detect script-injection sinks (${{ github.event.* }} → run:)"
@@ -58,8 +63,9 @@ const (
 	compArchivedActions    = "Flag third-party actions from archived repositories"
 	compKnownCVEs          = "Flag third-party actions with known CVEs (GitHub Advisory DB)"
 	compImpostorCommit     = "Flag third-party actions pinned to a commit SHA absent upstream (impostor commit)"
+	compLockfileListing    = "Flag actions a workflow lockfile entry does not list (the run or the step fails)"
 	compMutableRemoteExec  = "Flag actions that fetch+execute mutable remote code (SHA pin bypassed)"
-	compCachePoisoning     = "Flag release/publish jobs restoring an unscoped build cache"
+	compCachePoisoning     = "Flag jobs granted cache write on untrusted triggers (cache-mode: write on pull_request_target, issue_comment...)"
 	compDebugTraceGitHub   = "Flag Actions debug logging (ACTIONS_STEP_DEBUG / ACTIONS_RUNNER_DEBUG)"
 )
 
@@ -102,6 +108,15 @@ func isInteractiveInit() bool {
 	}
 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 }
+
+// initDefaultBranchIsForbiddenVersion is the wizard's Enter-through answer
+// for defaultBranchIsForbiddenVersion, and the value a state that was never
+// asked carries. It restates ruling R6 of the 2026-09-22 issues-page review
+// (the decision itself lives in
+// configuration.IncludesForbiddenVersionsControlConfig.IsDefaultBranchForbidden)
+// so a generated .plumber.yaml reads like the shipped one instead of
+// writing the opposite of the documented default.
+const initDefaultBranchIsForbiddenVersion = true
 
 // initWizardState collects answers from the survey.
 type initWizardState struct {
@@ -157,9 +172,22 @@ type initWizardState struct {
 	RequireTemplates      bool
 	RequiredTemplatesExpr string
 
-	// includesMustNotUseForbiddenVersions (when compForbidden selected)
+	// includesMustNotUseForbiddenVersions (when compForbidden selected).
+	// DefaultBranchIsForbiddenVersion is seeded from
+	// initDefaultBranchIsForbiddenVersion so a state built without asking
+	// reads the same way as one the operator pressed Enter through.
 	ForbiddenVersionsMultiline      string
 	DefaultBranchIsForbiddenVersion bool
+
+	// componentMustComeFromAuthorizedSources (when compAuthorizedComponents selected)
+	TrustedComponentsMultiline           string
+	TrustSameGroupComponentsEnabled      bool
+	TrustSameInstanceComponentsEnabled   bool
+	TrustGitlabOfficialComponentsEnabled bool
+
+	// functionMustComeFromAuthorizedSources (when compAuthorizedFunctions selected)
+	TrustedFunctionsMultiline      string
+	TrustSameGroupFunctionsEnabled bool
 
 	// securityJobsMustNotBeWeakened (when compSecurity selected). All
 	// three sub-toggles are tracked per provider: GitLab ships them off
@@ -392,8 +420,53 @@ func (st *initWizardState) askCompositionFirstHalf() error {
 		}
 		if err := survey.AskOne(&survey.Confirm{
 			Message: "Also treat the project's default branch name as a forbidden ref?",
-			Default: false,
+			Default: initDefaultBranchIsForbiddenVersion,
 		}, &st.DefaultBranchIsForbiddenVersion); err != nil {
+			return err
+		}
+	}
+	if compSelected(st, compAuthorizedComponents) && hasProvider(st, "gitlab") {
+		fmt.Fprintf(os.Stderr, "\n  › Authorized component sources (GitLab)\n")
+		if err := survey.AskOne(&survey.Confirm{
+			Message: "Trust CI/CD components under this project's own root namespace?",
+			Default: defaultTrustSameGroupComponents(),
+		}, &st.TrustSameGroupComponentsEnabled); err != nil {
+			return err
+		}
+		if err := survey.AskOne(&survey.Confirm{
+			Message: "Trust CI/CD components hosted on the same GitLab instance, any namespace?",
+			Help:    "Ignored on gitlab.com, where every user shares the instance.",
+			Default: defaultTrustSameInstanceComponents(),
+		}, &st.TrustSameInstanceComponentsEnabled); err != nil {
+			return err
+		}
+		if err := survey.AskOne(&survey.Confirm{
+			Message: "Trust GitLab's official components on gitlab.com (gitlab.com/components/*, gitlab.com/gitlab-org/*)?",
+			Default: defaultTrustGitlabOfficialComponents(),
+		}, &st.TrustGitlabOfficialComponentsEnabled); err != nil {
+			return err
+		}
+		if err := survey.AskOne(&survey.Multiline{
+			Message: "Additional trusted component source URL patterns (one per line)",
+			Help:    "Supports wildcards. Leave empty to rely only on the namespace/instance trust above.",
+			Default: strings.Join(defaultTrustedComponents(), "\n"),
+		}, &st.TrustedComponentsMultiline); err != nil {
+			return err
+		}
+	}
+	if compSelected(st, compAuthorizedFunctions) && hasProvider(st, "gitlab") {
+		fmt.Fprintf(os.Stderr, "\n  › Authorized function sources (GitLab)\n")
+		if err := survey.AskOne(&survey.Confirm{
+			Message: "Trust GitLab Functions under this project's own root namespace?",
+			Default: defaultTrustSameGroupFunctions(),
+		}, &st.TrustSameGroupFunctionsEnabled); err != nil {
+			return err
+		}
+		if err := survey.AskOne(&survey.Multiline{
+			Message: "Additional trusted function source URL patterns (one per line)",
+			Help:    "Supports wildcards. Leave empty to rely only on the namespace trust above.",
+			Default: strings.Join(defaultTrustedFunctions(), "\n"),
+		}, &st.TrustedFunctionsMultiline); err != nil {
 			return err
 		}
 	}
@@ -657,7 +730,7 @@ func runInitWizard(skipAnalyzePrompt bool) (*initWizardState, error) {
 	fmt.Fprintln(os.Stderr, "Press Enter to accept defaults, Space to toggle, and Ctrl-C to quit.")
 	fmt.Fprintln(os.Stderr)
 
-	st := &initWizardState{}
+	st := &initWizardState{DefaultBranchIsForbiddenVersion: initDefaultBranchIsForbiddenVersion}
 
 	// Step 0 — provider selection. Drives every downstream filter:
 	// which areas are offered, which questions appear inside each
@@ -714,6 +787,24 @@ func runInitWizard(skipAnalyzePrompt bool) (*initWizardState, error) {
 func boolPtrInit(b bool) *bool { return &b }
 func intPtrInit(i int) *int    { return &i }
 
+// securityJobsConfigInit builds one provider's security-jobs control config
+// from the wizard's multiline pattern text (falling back to defaults when it
+// is empty) and the three sub-toggle answers. Every call allocates fresh
+// toggle structs, so the GitLab and GitHub sections never share a pointer.
+func securityJobsConfigInit(patternsText string, defaults func() []string, allowFailure, rules, whenNotManual bool) *configuration.SecurityJobsWeakenedControlConfig {
+	p := parseLinesInit(patternsText)
+	if len(p) == 0 {
+		p = defaults()
+	}
+	return &configuration.SecurityJobsWeakenedControlConfig{
+		Enabled:                 boolPtrInit(true),
+		SecurityJobPatterns:     p,
+		AllowFailureMustBeFalse: &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(allowFailure)},
+		RulesMustNotBeRedefined: &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(rules)},
+		WhenMustNotBeManual:     &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(whenNotManual)},
+	}
+}
+
 // hasProvider reports whether the wizard state currently targets the
 // given canonical provider name ("gitlab" or "github"). Returns false
 // for an empty Providers slice — callers should always set at least
@@ -758,9 +849,14 @@ func providersFromProviderChoice(choice string) []string {
 // preserves historical behaviour for the (still common) GitLab-only
 // case.
 func autoDetectProviderForInit() []string {
-	out, err := exec.Command("git", "config", "--get", "remote.origin.url").Output()
+	// Through utils.GitOutput, not exec.Command: the wizard runs in the same kind of checkout
+	// `plumber analyze` does, and a raw invocation is refused on one owned by another uid without
+	// saying why (#464). The helper declares the inspected directory safe and logs git's own
+	// first stderr line, so a wizard that silently falls back to GitLab is at least diagnosable.
+	dir, _ := os.Getwd()
+	out, err := utils.GitOutput(dir, "config", "--get", "remote.origin.url")
 	if err == nil {
-		url := strings.ToLower(strings.TrimSpace(string(out)))
+		url := strings.ToLower(out)
 		switch {
 		case strings.Contains(url, "github.com"):
 			return []string{provGitHub}
@@ -807,9 +903,9 @@ func compositionOptionsForProviders(providers []string) []string {
 	}
 	var out []string
 	if hasGitLab {
-		out = append(out, compHardcoded, compUpToDate, compForbidden, compRefCollision)
+		out = append(out, compHardcoded, compUpToDate, compForbidden, compRefCollision, compAuthorizedComponents, compAuthorizedFunctions)
 	}
-	out = append(out, compSecurity, compDinD)
+	out = append(out, compSecurity, compDinD, compPackageManagers)
 	if hasGitLab {
 		out = append(out, compScripts, compJobVars)
 	}
@@ -821,6 +917,7 @@ func compositionOptionsForProviders(providers []string) []string {
 			compPRTargetHead,
 			compCheckoutPersist,
 			compDeclarePermissions,
+			compWorkflowValid,
 			compReusableSecrets,
 			compOverprovSecrets,
 			compTemplateInjection,
@@ -830,6 +927,7 @@ func compositionOptionsForProviders(providers []string) []string {
 			compArchivedActions,
 			compKnownCVEs,
 			compImpostorCommit,
+			compLockfileListing,
 			compMutableRemoteExec,
 			compCachePoisoning,
 			compDebugTraceGitHub,
@@ -961,6 +1059,23 @@ func defaultBranchPatterns() string {
 	return ""
 }
 
+// defaultTagProtection is the tagMustBeProtected block the wizard writes
+// with the access controls, enabled. The wizard asks nothing about it.
+// The embedded default lists no pattern, which requires rules on all tags
+// (the recommended setup); an empty list is omitted from the YAML, and an
+// absent namePatterns means the same thing.
+func defaultTagProtection() *configuration.TagProtectionControlConfig {
+	var patterns []string
+	if c := defaultGitLabControls().TagMustBeProtected; c != nil && len(c.NamePatterns) > 0 {
+		patterns = c.NamePatterns
+	}
+	return &configuration.TagProtectionControlConfig{
+		Enabled:                   boolPtrInit(true),
+		NamePatterns:              patterns,
+		RequireCreationRestricted: boolPtrInit(true),
+	}
+}
+
 // defaultTrustedActionsMinimumStars sources the star floor for
 // githubActionMustComeFromAuthorizedSources from the embedded default.
 func defaultTrustedActionsMinimumStars() int {
@@ -973,37 +1088,6 @@ func defaultTrustedActionsMinimumStars() int {
 func defaultGitHubDebugTraceVariables() []string {
 	if c := defaultGitHubControls().PipelineMustNotEnableDebugTrace; c != nil {
 		return c.ForbiddenVariables
-	}
-	return nil
-}
-
-// defaultCachePoisoning* mirror the shipped .plumber.yaml inventories for
-// releaseWorkflowsMustNotRestoreUntrustedCache. Kept in sync with the
-// embedded default by TestStarterGitHubControlsMatchEmbeddedDefault.
-func defaultCachePoisoningPublishActions() []string {
-	if c := defaultGitHubControls().ReleaseWorkflowsMustNotRestoreUntrustedCache; c != nil {
-		return c.PublishActions
-	}
-	return nil
-}
-
-func defaultCachePoisoningCacheActions() []configuration.CacheActionSpec {
-	if c := defaultGitHubControls().ReleaseWorkflowsMustNotRestoreUntrustedCache; c != nil {
-		return c.CacheActions
-	}
-	return nil
-}
-
-func defaultCachePoisoningPublishScriptPatterns() []string {
-	if c := defaultGitHubControls().ReleaseWorkflowsMustNotRestoreUntrustedCache; c != nil {
-		return c.PublishScriptPatterns
-	}
-	return nil
-}
-
-func defaultCachePoisoningPublishScriptExcludePatterns() []string {
-	if c := defaultGitHubControls().ReleaseWorkflowsMustNotRestoreUntrustedCache; c != nil {
-		return c.PublishScriptExcludePatterns
 	}
 	return nil
 }
@@ -1035,7 +1119,7 @@ func defaultGitHubTrustedActionOwners() []string {
 func runAnalyzeAuthHint(providers []string) string {
 	switch {
 	case len(providers) == 1 && providers[0] == "github":
-		return "no token needed for local-clone scan; export GH_TOKEN or run `gh auth login` for full results"
+		return "requires GH_TOKEN in the environment or `gh auth login`"
 	case len(providers) == 1 && providers[0] == "gitlab":
 		return "requires GITLAB_TOKEN in the environment"
 	default:
@@ -1075,6 +1159,63 @@ func defaultDangerousVariables() []string {
 func defaultJobOverrideVariables() []string {
 	if c := defaultGitLabControls().PipelineMustNotOverrideJobVariables; c != nil {
 		return c.Variables
+	}
+	return nil
+}
+
+// defaultTrustedComponents mirrors the .plumber.yaml default for
+// gitlab.controls.componentMustComeFromAuthorizedSources.trustedComponents.
+func defaultTrustedComponents() []string {
+	if c := defaultGitLabControls().ComponentMustComeFromAuthorizedSources; c != nil {
+		return c.TrustedComponents
+	}
+	return nil
+}
+
+// defaultTrustSameGroupComponents, defaultTrustSameInstanceComponents and
+// defaultTrustGitlabOfficialComponents source the wizard's Confirm defaults
+// for componentMustComeFromAuthorizedSources from the shipped default. An
+// unset toggle means true, the same default buildEngineConfig applies.
+func defaultTrustSameGroupComponents() bool {
+	if c := defaultGitLabControls().ComponentMustComeFromAuthorizedSources; c != nil {
+		return boolOrTrue(c.TrustSameGroupComponents)
+	}
+	return true
+}
+
+func defaultTrustSameInstanceComponents() bool {
+	if c := defaultGitLabControls().ComponentMustComeFromAuthorizedSources; c != nil {
+		return boolOrTrue(c.TrustSameInstanceComponents)
+	}
+	return true
+}
+
+func defaultTrustGitlabOfficialComponents() bool {
+	if c := defaultGitLabControls().ComponentMustComeFromAuthorizedSources; c != nil {
+		return boolOrTrue(c.TrustGitlabOfficialComponents)
+	}
+	return true
+}
+
+// defaultTrustSameGroupFunctions mirrors the .plumber.yaml default for
+// gitlab.controls.functionMustComeFromAuthorizedSources.trustSameGroupFunctions.
+func defaultTrustSameGroupFunctions() bool {
+	if c := defaultGitLabControls().FunctionMustComeFromAuthorizedSources; c != nil {
+		return boolOrTrue(c.TrustSameGroupFunctions)
+	}
+	return true
+}
+
+// boolOrTrue reads an optional toggle whose unset value means true.
+func boolOrTrue(b *bool) bool {
+	return b == nil || *b
+}
+
+// defaultTrustedFunctions mirrors the .plumber.yaml default for
+// gitlab.controls.functionMustComeFromAuthorizedSources.trustedFunctions.
+func defaultTrustedFunctions() []string {
+	if c := defaultGitLabControls().FunctionMustComeFromAuthorizedSources; c != nil {
+		return c.TrustedFunctions
 	}
 	return nil
 }
@@ -1179,6 +1320,7 @@ func (st *initWizardState) applyAccessControls(gl, gh *configuration.ProviderCon
 			MinMergeAccessLevel:       intPtrInit(parseIntInit(st.BranchMinMergeAccessLevel, 30)),
 			MinPushAccessLevel:        intPtrInit(parseIntInit(st.BranchMinPushAccessLevel, 40)),
 		}
+		gl.Controls.TagMustBeProtected = defaultTagProtection()
 		if st.MRApprovalMinEnabled {
 			gl.Controls.MergeRequestApprovalRulesMustRequireMinimumApprovals = &configuration.MRApprovalRulesMinApprovalsControlConfig{
 				Enabled:                  boolPtrInit(true),
@@ -1215,6 +1357,7 @@ func (st *initWizardState) applyAccessControls(gl, gh *configuration.ProviderCon
 			AllowForcePush:            boolPtrInit(st.BranchAllowForcePush),
 			CodeOwnerApprovalRequired: boolPtrInit(st.BranchCodeOwnerApprovalRequiredGitHub),
 		}
+		gh.Controls.TagMustBeProtected = defaultTagProtection()
 	}
 }
 
@@ -1318,6 +1461,30 @@ func (st *initWizardState) toPlumberConfig() *configuration.PlumberConfig {
 					Variables: vars,
 				}
 			}
+			if compSelected(st, compAuthorizedComponents) {
+				comps := parseLinesInit(st.TrustedComponentsMultiline)
+				if len(comps) == 0 {
+					comps = defaultTrustedComponents()
+				}
+				gl.Controls.ComponentMustComeFromAuthorizedSources = &configuration.ComponentAuthorizedSourcesControlConfig{
+					Enabled:                       boolPtrInit(true),
+					TrustSameGroupComponents:      boolPtrInit(st.TrustSameGroupComponentsEnabled),
+					TrustSameInstanceComponents:   boolPtrInit(st.TrustSameInstanceComponentsEnabled),
+					TrustGitlabOfficialComponents: boolPtrInit(st.TrustGitlabOfficialComponentsEnabled),
+					TrustedComponents:             comps,
+				}
+			}
+			if compSelected(st, compAuthorizedFunctions) {
+				funcs := parseLinesInit(st.TrustedFunctionsMultiline)
+				if len(funcs) == 0 {
+					funcs = defaultTrustedFunctions()
+				}
+				gl.Controls.FunctionMustComeFromAuthorizedSources = &configuration.FunctionAuthorizedSourcesControlConfig{
+					Enabled:                 boolPtrInit(true),
+					TrustSameGroupFunctions: boolPtrInit(st.TrustSameGroupFunctionsEnabled),
+					TrustedFunctions:        funcs,
+				}
+			}
 
 			if e := strings.TrimSpace(st.RequiredComponentsExpr); e != "" {
 				gl.Controls.PipelineMustIncludeComponent = &configuration.RequiredComponentsControlConfig{
@@ -1345,30 +1512,16 @@ func (st *initWizardState) toPlumberConfig() *configuration.PlumberConfig {
 		// so the two providers never alias the same pointer.
 		if compSelected(st, compSecurity) {
 			if gl != nil {
-				p := parseLinesInit(st.SecurityJobPatternsMultiline)
-				if len(p) == 0 {
-					p = defaultSecurityJobPatterns()
-				}
-				gl.Controls.SecurityJobsMustNotBeWeakened = &configuration.SecurityJobsWeakenedControlConfig{
-					Enabled:                 boolPtrInit(true),
-					SecurityJobPatterns:     p,
-					AllowFailureMustBeFalse: &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(st.SecuritySubAllowFailure)},
-					RulesMustNotBeRedefined: &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(st.SecuritySubRules)},
-					WhenMustNotBeManual:     &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(st.SecuritySubWhenNotManual)},
-				}
+				gl.Controls.SecurityJobsMustNotBeWeakened = securityJobsConfigInit(
+					st.SecurityJobPatternsMultiline, defaultSecurityJobPatterns,
+					st.SecuritySubAllowFailure, st.SecuritySubRules, st.SecuritySubWhenNotManual,
+				)
 			}
 			if gh != nil {
-				p := parseLinesInit(st.SecurityJobPatternsGitHubMultiline)
-				if len(p) == 0 {
-					p = defaultGitHubSecurityJobPatterns()
-				}
-				gh.Controls.SecurityJobsMustNotBeWeakened = &configuration.SecurityJobsWeakenedControlConfig{
-					Enabled:                 boolPtrInit(true),
-					SecurityJobPatterns:     p,
-					AllowFailureMustBeFalse: &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(st.SecuritySubAllowFailureGitHub)},
-					RulesMustNotBeRedefined: &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(st.SecuritySubRulesGitHub)},
-					WhenMustNotBeManual:     &configuration.SecurityJobsSubControlToggle{Enabled: boolPtrInit(st.SecuritySubWhenNotManualGitHub)},
-				}
+				gh.Controls.SecurityJobsMustNotBeWeakened = securityJobsConfigInit(
+					st.SecurityJobPatternsGitHubMultiline, defaultGitHubSecurityJobPatterns,
+					st.SecuritySubAllowFailureGitHub, st.SecuritySubRulesGitHub, st.SecuritySubWhenNotManualGitHub,
+				)
 			}
 		}
 
@@ -1398,6 +1551,16 @@ func (st *initWizardState) toPlumberConfig() *configuration.PlumberConfig {
 			if gh != nil {
 				gh.Controls.PipelineMustNotUseDockerInDocker = block
 			}
+		}
+
+		// Provider-independent: mise is a top-level block. It is the
+		// shipped default's, so the wizard and the default cannot drift.
+		// The default ships it disabled; picking package managers turns it
+		// on, and a present block with no `enabled` key is enabled.
+		if compSelected(st, compPackageManagers) {
+			m := *embeddedDefault().Mise
+			m.Enabled = nil
+			cfg.Mise = &m
 		}
 
 		// GitHub-only composition checks.
@@ -1440,6 +1603,9 @@ func (st *initWizardState) toPlumberConfig() *configuration.PlumberConfig {
 			if compSelected(st, compDeclarePermissions) {
 				gh.Controls.WorkflowsMustDeclarePermissions = &configuration.EnabledOnlyControlConfig{Enabled: boolPtrInit(true)}
 			}
+			if compSelected(st, compWorkflowValid) {
+				gh.Controls.WorkflowsMustBeValid = &configuration.EnabledOnlyControlConfig{Enabled: boolPtrInit(true)}
+			}
 			if compSelected(st, compReusableSecrets) {
 				gh.Controls.ReusableWorkflowsMustNotInheritSecrets = &configuration.EnabledOnlyControlConfig{Enabled: boolPtrInit(true)}
 			}
@@ -1467,17 +1633,14 @@ func (st *initWizardState) toPlumberConfig() *configuration.PlumberConfig {
 			if compSelected(st, compImpostorCommit) {
 				gh.Controls.ActionRefsMustExistUpstream = &configuration.EnabledOnlyControlConfig{Enabled: boolPtrInit(true)}
 			}
+			if compSelected(st, compLockfileListing) {
+				gh.Controls.WorkflowLockfileMustListReferences = &configuration.EnabledOnlyControlConfig{Enabled: boolPtrInit(true)}
+			}
 			if compSelected(st, compMutableRemoteExec) {
 				gh.Controls.ActionsMustNotExecuteMutableRemoteCode = &configuration.EnabledOnlyControlConfig{Enabled: boolPtrInit(true)}
 			}
 			if compSelected(st, compCachePoisoning) {
-				gh.Controls.ReleaseWorkflowsMustNotRestoreUntrustedCache = &configuration.CachePoisoningControlConfig{
-					Enabled:                      boolPtrInit(true),
-					PublishActions:               defaultCachePoisoningPublishActions(),
-					CacheActions:                 defaultCachePoisoningCacheActions(),
-					PublishScriptPatterns:        defaultCachePoisoningPublishScriptPatterns(),
-					PublishScriptExcludePatterns: defaultCachePoisoningPublishScriptExcludePatterns(),
-				}
+				gh.Controls.UntrustedTriggersMustNotWriteCache = &configuration.CacheWriteControlConfig{Enabled: boolPtrInit(true)}
 			}
 			if compSelected(st, compDebugTraceGitHub) {
 				fb := parseLinesInit(st.DebugForbiddenVariablesGitHubMultiline)

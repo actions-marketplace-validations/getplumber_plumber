@@ -37,6 +37,48 @@ Because there is no Go type standing between the assertion and the bytes,
 a tag or shape regression fails this test even when it would silently
 decode clean into `platformPush`.
 
+The optional `bom` section (the pipeline's bill of materials) is asserted the
+same way, in `TestPlatformBOMFrom_WireShape` and
+`TestBuildPlatformPush_CarriesTheBOM`: its own `version`, snake_case keys
+throughout (`latest_version`, `up_to_date`, `component_name`, `from_catalog`,
+`overridden_jobs[].job`, `forbidden_tag`, `runner_tags`), and the three-state
+booleans omitted rather than defaulted when no control determined them.
+`TestPlatformBOMFrom_Bounds` covers the sizing rule: past any bound the whole
+section is dropped and the bound is named, never truncated, because the
+platform replaces a project's dependency edges with the pushed set in one go
+and a short bill would delete real dependencies. The last of those bounds is
+the 256 KiB document cap, which is a property of the encoded bytes rather than
+of a count, so it is checked on the marshalled section.
+
+Two shape rules inside the section are asserted for the same reason:
+`includes`, `images` and `jobs` are ALWAYS present (`[]` when empty), so the
+projection never has to guess whether an absent key means zero or unknown
+(`TestPlatformBOMFrom_AlwaysEmitsTheThreeArrays`), and every reference on the
+wire goes through one normalisation, so the same upstream written as a job
+image and as a service reaches the platform as one `<registry>/<name>` key
+(`TestPlatformBOMFrom_BareNameGetsTheDockerHubNamespace`). A reference the run
+never resolved is left out of the section entirely
+(`TestPlatformBOMFrom_UnresolvedImagesAreOmitted` and its services sibling);
+the PBOM artifact still lists it.
+
+A GitHub push carries the same section, built by the generator the GitHub
+`--pbom` artifact is written from: the actions as `action` includes, the
+job-level reusable workflow calls as `reusableWorkflow` includes, and the job
+containers, services and `docker://` steps as images
+(`TestBuildPlatformPush_GitHubCarriesTheBOM`). A GitHub include never carries
+`up_to_date`: the contract defines it as the CLI's verdict on currency,
+absent when none, and the CLI reaches none on GitHub (the artifact's
+pinning indicator stays in the artifact,
+`TestBuildPlatformPush_GitHubIncludesCarryNoCurrencyVerdict`). A GitHub run
+with a workflow file that did not parse sends no section either, degraded or
+not, while a run whose workflows parse and declare no dependency sends the
+empty one (`TestBuildPlatformPush_GitHubNoBOMWhenAWorkflowDoesNotParse`,
+`TestBuildPlatformPush_GitHubDependencyFreeRunSendsTheEmptyBill`). A degraded GitHub run sends no
+section (`TestBuildPlatformPush_GitHubNoBOMOnADegradedCollection`), and in
+platform mode its flags come from the policy runs' union, never the local
+configuration's findings
+(`TestBuildPlatformPush_GitHubPlatformModeFlagsComeFromThePolicyUnion`).
+
 ## Capturing the bytes that actually go over the wire
 
 The rest of `platform_push_test.go` (`TestMaybePushPlatform_PostsThePush`
@@ -96,6 +138,50 @@ To check a change by hand against a live platform, POST a finding both ways
 and compare - without provenance it is a 422 naming the offending path, with
 `"valueProvenance": "ci_file"` it is a 201.
 
+## The dismissed marker
+
+A finding whose platform identity matches an entry in `/context`'s
+`dismissed_issues` (#447) is marked by `control.MarkDismissed` right after
+fingerprinting, and a failed control's pushed entries carry that as
+`"dismissed":true` (`platformFinding.Dismissed`, omitted entirely when
+false). The finding is still pushed, exactly like any other fail entry: the
+marker is a claim about what the platform already knows, not a reason to
+withhold data from it.
+
+To see it in a captured request, follow the same flow as above (an
+`httptest.Server` reading the push body), decode into `map[string]any`
+rather than `platformPush`, walk `results[0].findings`, and check each
+entry's `"dismissed"` key: present and `true` on a dismissed finding's
+entry, absent on every other one.
+`TestMaybePushPlatform_DismissedFindingWireShape` in
+`cmd/platform_push_test.go` is the pinned example.
+
+The wiring one level up - `markPlatformDismissedFindings` running between
+`StampFingerprints` and `buildComplianceSummary`, which is what makes the mark
+happen at all on a real run - lives in one place, `finalizeFindings`
+(`cmd/analyze_shared.go`), called by both entry points: `runWithProvider` for
+GitLab and `presentResultWithProvider` for the GitHub paths. It is pinned by
+`TestSharedPipeline_ServedDismissalMarksThePushAndLeavesTheScore` in the same
+file, which drives BOTH of them (the GitLab one with the provider's `Run`
+stubbed to a canned result). The test builds the served entry the way the
+platform does (`identity.PlatformHash` of the finding after stamping, at
+`identity.RecipeVersion`) and reads both the marker on the wire and the score
+that run computed, so dropping the call - or reintroducing a copy of the
+sequence without it - fails there instead of shipping.
+
+The `--output` JSON report is the one output with no marker on it, on purpose:
+its finding objects are the same bytes the identity recipe hashes, so a field
+added there would change the identity the platform and the CLI have to agree
+on. The CSV export (a `dismissed` column) and the OCSF export (a
+`dismissed: true` key) are free of that constraint and do carry it.
+
+A dismissed finding is never dropped anywhere it would otherwise appear: the
+terminal's Controls summary table counts it in a control's issue total and
+per-severity tally (a per-control inventory of what ran, not the live
+verdict), while that same finding is excluded from the Plumber Score and
+called out separately, as "N issues, M dismissed", in the Failed Controls
+detail section right below it.
+
 ## Testing platform mode end to end
 
 Platform mode (`--platform`) reads `/context` and `/resolved-config` before
@@ -112,12 +198,12 @@ snapshot goes in `project_snapshots.data` using the shapes
 `platform/backend/snapshot/collector.go` writes (`branch_protection` is
 `{"protections": [...]}`, not a map of branch names).
 
-The one check worth doing on every change to the collection lanes: run the
-same commit with and without `--platform` and diff the per-control statuses.
-Every difference must be a control moving to `not_evaluable`. A control that
-gains findings under `--platform` is a false positive from a data lane that
-went missing, not a real detection - see `control/lanes.go` for why job
-attribution in particular fails that way.
+Since platform mode evaluates only the resolved policies, a run with and
+without `--platform` no longer evaluates the same control set, so diffing the
+two is not a lane check any more. To check a collection lane, compare a
+platform-mode run against the SAME policy evaluated locally by writing that
+policy's control tree into a `.plumber.yaml` and running without `--platform`:
+every difference must be a control moving to `not_evaluable`.
 
 `internal/platform/live_test.go` exercises the client against a running
 platform and skips unless `PLUMBER_E2E_PLATFORM`, `PLUMBER_E2E_TOKEN` and

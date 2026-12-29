@@ -1,202 +1,129 @@
-# cache-poisoning — flag release / publish jobs that restore a build
-# cache without a release-ref-scoped key. GitHub Actions caches are
-# shared across branches with permissive fallback: a PR run on a feature
-# branch can populate the same cache key that a later release-triggered
-# job restores, silently injecting compromised artefacts into the
-# published output (the May 2026 TanStack vector).
+# cache-poisoning — flag jobs granted cache write on an untrusted trigger.
 #
-# A job is release context when its workflow triggers include `release`,
-# it runs a publish action, or it runs a publish command in a script. A
-# restore is flagged unless BOTH the cache key and every restore-keys
-# fallback weave the release ref.
+# GitHub isolates caches by ref: a run restores caches saved for its own
+# ref and for the default branch. Only push, workflow_dispatch,
+# repository_dispatch, delete, registry_package, page_build and schedule
+# runs can create or overwrite caches in the default branch's scope; any
+# other event that runs on the default branch (pull_request_target,
+# issue_comment, workflow_run...) gets read-only cache access. An explicit
+# cache-mode: write or write-only, on the job or its workflow, lifts that
+# restriction: code running in such a run (a comment body, a pull
+# request's head, an upstream run's artifact) can write caches every
+# default-branch run restores.
 #
-# This rule is data-driven: the entire action/script inventory AND the
-# per-action cache semantics come from input.config.cachePoisoning, so
-# the yaml is the single source of truth and the rego hardcodes nothing
-# about which actions exist. Config shape:
+# pull_request (and its review events), release and merge_group never run
+# on the default branch: they write only their own ref's scope, which no
+# default-branch run reads, so they are safe as well.
 #
-#   publishActions:        ["owner/repo", ...]
-#   publishScriptPatterns: ["<regex>", ...]
-#   cacheActions:
-#     - { action: "actions/cache",       mode: "always" }
-#     - { action: "actions/setup-go",    mode: "default", disableInput: "cache", disableValue: false }
-#     - { action: "gradle/actions/setup-gradle", mode: "default", disableInput: "cache-disabled", disableValue: true }
-#     - { action: "actions/setup-node",  mode: "opt-in",  enableInput: "cache" }
+# The parser resolves the effective cache-mode (the job's own, else the
+# workflow's) into job.cacheMode.effective. GitHub accepts an expression
+# there only when it reads no context, so the value is the same on every
+# run; an expression reading one makes the workflow file invalid and
+# resolves to "", which never fires.
 #
-# mode:
-#   always   restores whenever the action is present.
-#   default  restores unless disableInput holds disableValue.
-#   opt-in   restores only when enableInput names a manager (a non-empty,
-#            non-"false" string).
-#
-# The only thing kept in code is the github.ref* scope-token regex — what
-# counts as "weaving the release ref" is fixed GitHub expression syntax.
+# Config (input.config.untrustedTriggersMustNotWriteCache):
+#   exemptWorkflows: globs on the workflow file name ("triage.yml")
+#   exemptJobs:      globs on the job name ("<workflow>/<job>")
+# An exempted job is accepted risk: skipped here, listed in the output.
 package cache_poisoning
 
 import rego.v1
 
-_publish_actions := object.get(input, ["config", "cachePoisoning", "publishActions"], [])
+# cache_write_safe_triggers: the events allowed to write the cache,
+# GitHub's trusted triggers plus the events that write their own ref only.
+cache_write_safe_triggers := {
+	"push", "workflow_dispatch", "repository_dispatch", "delete",
+	"registry_package", "page_build", "schedule",
+	"pull_request", "pull_request_review", "pull_request_review_comment",
+	"release", "merge_group",
+}
 
-_publish_script_patterns := object.get(input, ["config", "cachePoisoning", "publishScriptPatterns"], [])
-
-_publish_script_exclude_patterns := object.get(input, ["config", "cachePoisoning", "publishScriptExcludePatterns"], [])
-
-_cache_action_specs := object.get(input, ["config", "cachePoisoning", "cacheActions"], [])
-
-# A release-scoped reference weaves the ref, tag, sha, or a run-unique
-# token into the key as a real `${{ ... }}` expression. The literal text
-# "github.ref_name" outside an expression is a constant string (never
-# expanded, same key every run), and `github.ref_type` is just
-# "branch"/"tag" (shared by every release) — the `\$\{\{` anchor and the
-# trailing `\b` reject both. run_id / run_number are unique per run, so
-# a key woven with them can never restore another run's cache.
-release_scope_pattern := `\$\{\{[^}]*\bgithub\.(ref(_name)?|sha|run_id|run_number|event\.release|event\.pull_request\.head\.sha)\b[^}]*\}\}`
+_cfg := object.get(input, ["config", "untrustedTriggersMustNotWriteCache"], {})
 
 deny contains finding if {
-	some i, j
-	job := input.pipeline.jobs[i]
-	not _job_allowed(job)
-	_is_release_context(job)
-	action := job.uses[j]
-	_restores_cache(action)
-	not _properly_scoped(action)
-	finding := {
-		"code":     "ISSUE-705",
+	some job in input.pipeline.jobs
+	decl := job.cacheMode
+	decl.effective in {"write", "write-only"}
+	risky := sort({t | some t in _effective_triggers(job); not t in cache_write_safe_triggers})
+	count(risky) > 0
+	not _exempt(job)
+	base := {
+		"code": "ISSUE-705",
 		"severity": "high",
-		"message":  sprintf("job %q restores a cache via %q on a release-type trigger — scope the key (and any restore-keys) to the release ref or disable caching on publish paths", [job.name, action.uses]),
-		"job":      job.name,
-		"uses":     action.uses,
-		"line":     object.get(action, "line", 0),
+		"message": sprintf("job %q runs on %s with cache-mode: %s%s, which lifts GitHub's read-only cache access for these events: code in such a run can write caches that default-branch runs restore. Set cache-mode: read on this job", [job.name, concat(", ", risky), decl.value, _where(decl)]),
+		"job": job.name,
+		"line": decl.line,
+		"subject": _subject(job, decl),
+		"cacheMode": decl.value,
+		"cacheModeLevel": decl.level,
+		"triggers": risky,
 	}
+	finding := object.union(base, _blocked_fields(job, risky))
 }
 
-# ── release context ──────────────────────────────────────────────────
-_is_release_context(job) if {
-	some t in job.triggers
-	t == "release"
+# _blocked_fields: when every risky trigger is blocked by an Actions policy
+# (on the job's own workflow, or on each caller supplying it), the finding
+# carries triggersBlocked and the evidence of the first block found, which
+# the control layer reads to downgrade it. Nothing is added otherwise.
+_blocked_fields(job, risky) := {"triggersBlocked": true, "blockedEvidence": _blocked_evidence(job, risky)} if {
+	count({t | some t in risky; _unblocked(job, t)}) == 0
+} else := {}
+
+# _unblocked: t reaches the job through some source (its own triggers, or a
+# caller's) that does not block it.
+_unblocked(job, t) if {
+	"workflow_call" in object.get(job, "triggers", [])
+	some c in object.get(job, "callers", [])
+	t in object.get(c, "triggers", [])
+	not t in object.get(c, "blockedTriggers", [])
 }
 
-_is_release_context(job) if {
-	some k
-	_is_publish_action(job.uses[k].uses)
+_unblocked(job, t) if {
+	t in object.get(job, "triggers", [])
+	t != "workflow_call"
+	not t in object.get(job, "blockedTriggers", [])
 }
 
-_is_release_context(job) if {
-	some k
-	some pat in _publish_script_patterns
-	regex.match(pat, job.scripts[k])
-	not _script_excluded(job.scripts[k])
+_blocked_evidence(job, risky) := object.get(job, "eventPolicyEvidence", "") if {
+	some t in risky
+	t in object.get(job, "triggers", [])
+	t in object.get(job, "blockedTriggers", [])
+} else := ev if {
+	evs := [object.get(c, "eventPolicyEvidence", "") |
+		some c in object.get(job, "callers", [])
+		some t in risky
+		t in object.get(c, "blockedTriggers", [])
+	]
+	count(evs) > 0
+	ev := evs[0]
+} else := ""
+
+_where(decl) := " (set on the workflow)" if decl.level == "workflow"
+
+else := ""
+
+# One declaration, one fix: a workflow-level cache-mode is the workflow's,
+# a job-level one the job's.
+_subject(job, decl) := _basename(job.originFile) if decl.level == "workflow"
+
+else := job.name
+
+# _effective_triggers: the job's own events; a reusable workflow
+# (workflow_call) runs under each caller's events instead.
+_effective_triggers(job) := {t | some t in object.get(job, "triggers", []); t != "workflow_call"} | {t |
+	"workflow_call" in object.get(job, "triggers", [])
+	some c in object.get(job, "callers", [])
+	some t in object.get(c, "triggers", [])
 }
 
-# A script that matches an exclude pattern is not publish intent — e.g.
-# `npm publish --dry-run` pack checks or gradle publishToMavenLocal.
-_script_excluded(script) if {
-	some pat in _publish_script_exclude_patterns
-	regex.match(pat, script)
+_exempt(job) if {
+	some pattern in object.get(_cfg, "exemptWorkflows", [])
+	glob.match(pattern, null, _basename(object.get(job, "originFile", "")))
 }
 
-_is_publish_action(uses) if {
-	some p in _publish_actions
-	_uses_prefix(uses, p)
-}
-
-# ── does the action restore a cache? (fully spec-driven) ─────────────
-_restores_cache(action) if {
-	some spec in _cache_action_specs
-	_uses_prefix(action.uses, spec.action)
-	_cache_active(action, spec)
-}
-
-_cache_active(_, spec) if spec.mode == "always"
-
-_cache_active(action, spec) if {
-	spec.mode == "default"
-	not _cache_disabled(action, spec)
-}
-
-_cache_active(action, spec) if {
-	spec.mode == "opt-in"
-	_cache_enabled(action, spec)
-}
-
-# A default-on action is disabled when its disableInput holds disableValue
-# (matched against the YAML boolean and the quoted-string form, any case).
-_cache_disabled(action, spec) if {
-	v := action.with[spec.disableInput]
-	_as_bool(v) == spec.disableValue
-}
-
-# An opt-in action caches only when its enableInput names a manager.
-# When the spec carries enableContains, the input value must also
-# contain that substring (e.g. build-push-action restores a poisonable
-# cache only when cache-from mentions type=gha, not type=registry).
-_cache_enabled(action, spec) if {
-	c := action.with[spec.enableInput]
-	is_string(c)
-	c != ""
-	lower(c) != "false"
-	_enable_value_matches(c, spec)
-}
-
-_enable_value_matches(_, spec) if not spec.enableContains
-
-_enable_value_matches(c, spec) if contains(lower(c), lower(spec.enableContains))
-
-# Normalise a with-value to a bool: a real bool as-is, or a "true"/"false"
-# string (any case) to its bool. Anything else is undefined (no match).
-_as_bool(v) := v if is_boolean(v)
-
-_as_bool(v) := true if {
-	is_string(v)
-	lower(v) == "true"
-}
-
-_as_bool(v) := false if {
-	is_string(v)
-	lower(v) == "false"
-}
-
-# ── key scoping ──────────────────────────────────────────────────────
-# Properly scoped means the key weaves the ref AND no restore-keys entry
-# falls back to an unscoped prefix.
-_properly_scoped(action) if {
-	_key_is_release_scoped(action)
-	not _has_unscoped_restore_key(action)
-}
-
-_key_is_release_scoped(action) if {
-	key := action.with.key
-	is_string(key)
-	regex.match(release_scope_pattern, key)
-}
-
-_has_unscoped_restore_key(action) if {
-	some k in _restore_keys(action)
-	trim_space(k) != ""
-	not regex.match(release_scope_pattern, k)
-}
-
-# restore-keys is authored either as a `|` block scalar (one key per
-# line) or a YAML list.
-_restore_keys(action) := ks if {
-	is_string(action.with["restore-keys"])
-	ks := split(action.with["restore-keys"], "\n")
-}
-
-_restore_keys(action) := ks if {
-	is_array(action.with["restore-keys"])
-	ks := action.with["restore-keys"]
-}
-
-# ── allowlist: jobs the org has reviewed and accepted ────────────────
-_job_allowed(job) if {
-	some pattern in object.get(input, ["config", "cachePoisoning", "allowedJobs"], [])
+_exempt(job) if {
+	some pattern in object.get(_cfg, "exemptJobs", [])
 	glob.match(pattern, null, job.name)
 }
 
-# ── helpers ──────────────────────────────────────────────────────────
-# GitHub resolves owner/repo case-insensitively, so the inventory match
-# must too (swatinem/rust-cache == Swatinem/rust-cache).
-_uses_prefix(uses, p) if lower(uses) == lower(p)
-
-_uses_prefix(uses, p) if startswith(lower(uses), lower(sprintf("%s@", [p])))
+_basename(path) := regex.replace(path, `^.*/`, "")

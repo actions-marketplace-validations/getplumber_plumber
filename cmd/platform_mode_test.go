@@ -8,8 +8,10 @@ import (
 	"testing"
 
 	"github.com/getplumber/plumber/configuration"
+	"github.com/getplumber/plumber/control"
 	"github.com/getplumber/plumber/internal/cidigest"
 	"github.com/getplumber/plumber/internal/platform"
+	providerPkg "github.com/getplumber/plumber/provider"
 )
 
 // TestLocalDigestVersionMatchesCidigest pins the two halves of the pair
@@ -139,10 +141,180 @@ func TestSetupPlatformMode_NilWithoutTheFlag(t *testing.T) {
 
 	for _, v := range []string{"", "   ", platformSentinelURL} {
 		platformURL = v
-		if got := setupPlatformMode(testProvider(t), &configuration.Configuration{}); got != nil {
+		got, err := setupPlatformMode(testProvider(t), &configuration.Configuration{})
+		if err != nil {
+			t.Fatalf("platformURL=%q: unexpected error %v", v, err)
+		}
+		if got != nil {
 			t.Fatalf("platformURL=%q must not enter platform mode, got %+v", v, got)
 		}
 	}
+}
+
+// TestSetupPlatformMode_Row46_PlainHTTPRequiresOptIn covers platform
+// decision row 46: a plain-http --platform endpoint whose host is not
+// loopback lets an on-path attacker read the CI OIDC id-token and rewrite
+// the response that carries the run's own verdict and served dismissals, so
+// it must be refused before any token is minted or client built, unless the
+// operator opts in with --platform-allow-http.
+func TestSetupPlatformMode_Row46_PlainHTTPRequiresOptIn(t *testing.T) {
+	restoreURL, restoreAllow := platformURL, platformAllowHTTP
+	t.Cleanup(func() {
+		platformURL = restoreURL
+		platformAllowHTTP = restoreAllow
+	})
+	// No token env set: a run that (wrongly) got past the scheme check would
+	// still fail here with "no CI OIDC id-token available", a DIFFERENT
+	// error than the refusal this test checks for. That keeps the two
+	// failure modes from being confused with one another.
+	_ = os.Unsetenv(gitlabPlatformTokenEnv)
+
+	const wantRefusalPrefix = "refusing to send platform credentials over plain http to "
+
+	t.Run("plain http to a non-loopback host is refused without the flag", func(t *testing.T) {
+		platformURL = "http://platform.example.com"
+		platformAllowHTTP = false
+
+		got, err := setupPlatformMode(testProvider(t), &configuration.Configuration{})
+		if got != nil {
+			t.Fatalf("want no run context on refusal, got %+v", got)
+		}
+		if err == nil {
+			t.Fatal("want a refusal error, got nil")
+		}
+		if !strings.HasPrefix(err.Error(), wantRefusalPrefix) {
+			t.Fatalf("error = %q, want prefix %q", err.Error(), wantRefusalPrefix)
+		}
+		if !strings.Contains(err.Error(), "platform.example.com") {
+			t.Fatalf("error = %q, want it to name the refused host", err.Error())
+		}
+		if !strings.Contains(err.Error(), "--platform-allow-http") || !strings.Contains(err.Error(), "PLUMBER_ANALYZE_PLATFORM_ALLOW_HTTP=1") {
+			t.Fatalf("error = %q, want it to name the opt-in", err.Error())
+		}
+	})
+
+	t.Run("plain http to loopback is allowed without the flag", func(t *testing.T) {
+		for _, host := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080"} {
+			platformURL = host
+			platformAllowHTTP = false
+
+			got, err := setupPlatformMode(testProvider(t), &configuration.Configuration{})
+			if err != nil {
+				t.Fatalf("host %q: unexpected refusal: %v", host, err)
+			}
+			// No token was supplied, so the run degrades to a ContextErr
+			// rather than being refused outright - proving the scheme check
+			// let it through.
+			if got == nil || got.ContextErr == nil {
+				t.Fatalf("host %q: want a degraded run context (no token supplied), got %+v", host, got)
+			}
+		}
+	})
+
+	t.Run("plain http to a non-loopback host is allowed with the flag", func(t *testing.T) {
+		platformURL = "http://platform.example.com"
+		platformAllowHTTP = true
+
+		got, err := setupPlatformMode(testProvider(t), &configuration.Configuration{})
+		if err != nil {
+			t.Fatalf("unexpected refusal with --platform-allow-http: %v", err)
+		}
+		if got == nil || got.ContextErr == nil {
+			t.Fatalf("want a degraded run context (no token supplied), got %+v", got)
+		}
+	})
+
+	t.Run("https is unaffected by the flag", func(t *testing.T) {
+		platformURL = "https://platform.example.com"
+		platformAllowHTTP = false
+
+		got, err := setupPlatformMode(testProvider(t), &configuration.Configuration{})
+		if err != nil {
+			t.Fatalf("https must never be refused: %v", err)
+		}
+		if got == nil || got.ContextErr == nil {
+			t.Fatalf("want a degraded run context (no token supplied), got %+v", got)
+		}
+	})
+}
+
+// TestPresentResultWithProvider_Row46_GitHubPathRefusesPlainHTTP pins the
+// SAME row-46 refusal on the OTHER of setupPlatformMode's two call sites:
+// presentResultWithProvider (analyze_shared.go), which is the only path a
+// GitHub run reaches it through - a GitLab run reaches it via runAnalyze in
+// analyze_gitlab.go instead, already covered by
+// TestSetupPlatformMode_Row46_PlainHTTPRequiresOptIn above. Without a test
+// exercising THIS call site, a change that swallowed or bypassed the
+// returned error here would send the CI OIDC id-token to a plain-http
+// platform in the clear on a GitHub run, with nothing to catch it.
+func TestPresentResultWithProvider_Row46_GitHubPathRefusesPlainHTTP(t *testing.T) {
+	restoreURL, restoreAllow := platformURL, platformAllowHTTP
+	t.Cleanup(func() {
+		platformURL = restoreURL
+		platformAllowHTTP = restoreAllow
+	})
+	// Unset: a run that (wrongly) got past the scheme check then degrades to
+	// "no CI OIDC id-token available" (err == nil, a ContextErr instead)
+	// rather than an HTTP round trip - the same no-network guarantee
+	// TestSetupPlatformMode_Row46_PlainHTTPRequiresOptIn relies on, and what
+	// keeps a bypass from being confused with a refusal below.
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+	t.Setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+
+	gh, ok := providerPkg.Get("github")
+	if !ok {
+		t.Skip("github provider not registered")
+	}
+	pc := testDefaultPlumberConfig(t)
+
+	const wantRefusalPrefix = "refusing to send platform credentials over plain http to "
+
+	t.Run("plain http to a non-loopback host is refused without the flag", func(t *testing.T) {
+		platformURL = "http://platform.example.com"
+		platformAllowHTTP = false
+		conf := &configuration.Configuration{PlumberConfig: pc}
+
+		err := presentResultWithProvider(gh, nil, &control.AnalysisResult{}, conf)
+		if err == nil {
+			t.Fatal("want a refusal error, got nil")
+		}
+		if !strings.HasPrefix(err.Error(), wantRefusalPrefix) {
+			t.Fatalf("error = %q, want prefix %q", err.Error(), wantRefusalPrefix)
+		}
+		if !strings.Contains(err.Error(), "platform.example.com") {
+			t.Fatalf("error = %q, want it to name the refused host", err.Error())
+		}
+		if !strings.Contains(err.Error(), "--platform-allow-http") || !strings.Contains(err.Error(), "PLUMBER_ANALYZE_PLATFORM_ALLOW_HTTP=1") {
+			t.Fatalf("error = %q, want it to name the opt-in", err.Error())
+		}
+		// A refusal must leave no run context (and so no token, no client)
+		// behind: setupPlatformMode returns (nil, err), never (rc, err).
+		if conf.PlatformRun != nil {
+			t.Fatalf("want no run context on refusal, got %+v", conf.PlatformRun)
+		}
+	})
+
+	t.Run("plain http to loopback is allowed without the flag", func(t *testing.T) {
+		platformURL = "http://127.0.0.1:8080"
+		platformAllowHTTP = false
+		conf := &configuration.Configuration{PlumberConfig: pc}
+
+		var err error
+		_ = captureStdoutAll(t, func() {
+			_ = captureStderr(t, func() {
+				err = presentResultWithProvider(gh, nil, &control.AnalysisResult{}, conf)
+			})
+		})
+		if err != nil {
+			t.Fatalf("loopback http must not be refused: %v", err)
+		}
+		// No token was supplied (ACTIONS_ID_TOKEN_REQUEST_URL/TOKEN unset),
+		// so the run degrades to a ContextErr rather than being refused
+		// outright - proving the scheme check let it through.
+		if conf.PlatformRun == nil || conf.PlatformRun.ContextErr == nil {
+			t.Fatalf("want a degraded run context (no token supplied), got %+v", conf.PlatformRun)
+		}
+	})
 }
 
 // TestReportPlatformMode_AlwaysReportsProvenance pins that the platform
@@ -228,14 +400,68 @@ func TestPlatformAnalyzedSha(t *testing.T) {
 
 	t.Run("the CI environment wins when present", func(t *testing.T) {
 		t.Setenv(env, "cisha")
-		if got, fromAnchor := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "cisha" || fromAnchor {
+		if got, fromAnchor, _ := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "cisha" || fromAnchor {
 			t.Fatalf("got %q", got)
+		}
+	})
+	// A merged results pipeline (or a merge train) runs on an ephemeral merge
+	// commit that no branch or tag points to, and GitLab refuses to merge a
+	// configuration at such a commit ("a commit not associated with a Git
+	// reference (a detached commit)", customer report 2026-11-05). The source
+	// branch head is on a real ref and carries the configuration under
+	// review, so that is the commit the platform is asked to resolve at.
+	t.Run("a merged results pipeline resolves at the source branch head", func(t *testing.T) {
+		t.Setenv(env, "mergecommit")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceSHA, "sourcehead")
+		if got, fromAnchor, _ := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "sourcehead" || fromAnchor {
+			t.Fatalf("got %q, want the source branch head", got)
+		}
+	})
+	t.Run("a source sha equal to the commit sha changes nothing", func(t *testing.T) {
+		t.Setenv(env, "cisha")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceSHA, "cisha")
+		if got, fromAnchor, _ := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "cisha" || fromAnchor {
+			t.Fatalf("got %q", got)
+		}
+	})
+	t.Run("a source sha without a commit sha is not a CI job", func(t *testing.T) {
+		t.Setenv(env, "")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceSHA, "sourcehead")
+		if got, fromAnchor, _ := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "anchorsha" || !fromAnchor {
+			t.Fatalf("got %q, want the anchor's sha: the source sha alone says nothing", got)
+		}
+	})
+	// A merge request from a FORK: the configuration under review lives in
+	// the source project, and the platform resolves against the project the
+	// job belongs to, so neither the merge commit nor the fork's head is a
+	// commit it can merge there (GitLab answers "a commit not associated
+	// with a Git reference"). No sha is returned, with the reason, so the
+	// run reports the config unavailable (controls not_evaluable) instead of
+	// an INVALID verdict nothing established.
+	t.Run("a merge request from a fork yields no sha and names the reason", func(t *testing.T) {
+		t.Setenv(env, "mergecommit")
+		t.Setenv(p.CIEnvVars().RepoPath, "group/target")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceProjectPath, "someone/fork-of-target")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceSHA, "forkhead")
+		got, fromAnchor, reason := platformAnalyzedSha(p, &configuration.Configuration{}, anchor)
+		if got != "" || fromAnchor || reason != platform.ReasonForkPipeline {
+			t.Fatalf("got %q fromAnchor=%v reason=%q, want no sha and the fork reason", got, fromAnchor, reason)
+		}
+	})
+	t.Run("a merge request from the same project is not a fork", func(t *testing.T) {
+		t.Setenv(env, "mergecommit")
+		t.Setenv(p.CIEnvVars().RepoPath, "group/target")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceProjectPath, "group/target")
+		t.Setenv(p.CIEnvVars().MergeRequestSourceSHA, "sourcehead")
+		got, _, reason := platformAnalyzedSha(p, &configuration.Configuration{}, anchor)
+		if got != "sourcehead" || reason != "" {
+			t.Fatalf("got %q reason=%q, want the source head and no reason", got, reason)
 		}
 	})
 
 	t.Run("falls back to the anchor for the default branch", func(t *testing.T) {
 		t.Setenv(env, "")
-		if got, fromAnchor := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "anchorsha" || !fromAnchor {
+		if got, fromAnchor, _ := platformAnalyzedSha(p, &configuration.Configuration{}, anchor); got != "anchorsha" || !fromAnchor {
 			t.Fatalf("got %q, want the anchor's sha", got)
 		}
 	})
@@ -243,7 +469,7 @@ func TestPlatformAnalyzedSha(t *testing.T) {
 	t.Run("falls back when --branch names the anchor's own ref", func(t *testing.T) {
 		t.Setenv(env, "")
 		conf := &configuration.Configuration{Branch: "main"}
-		if got, fromAnchor := platformAnalyzedSha(p, conf, anchor); got != "anchorsha" || !fromAnchor {
+		if got, fromAnchor, _ := platformAnalyzedSha(p, conf, anchor); got != "anchorsha" || !fromAnchor {
 			t.Fatalf("got %q", got)
 		}
 	})
@@ -254,27 +480,27 @@ func TestPlatformAnalyzedSha(t *testing.T) {
 	t.Run("refuses to reuse the anchor for a DIFFERENT branch", func(t *testing.T) {
 		t.Setenv(env, "")
 		conf := &configuration.Configuration{Branch: "feature-x"}
-		if got, _ := platformAnalyzedSha(p, conf, anchor); got != "" {
+		if got, _, _ := platformAnalyzedSha(p, conf, anchor); got != "" {
 			t.Fatalf("got %q, want no sha: the anchor describes %q, not %q", got, anchor.Ref, conf.Branch)
 		}
 	})
 
 	t.Run("no anchor and no CI env yields no sha", func(t *testing.T) {
 		t.Setenv(env, "")
-		if got, _ := platformAnalyzedSha(p, &configuration.Configuration{}, nil); got != "" {
+		if got, _, _ := platformAnalyzedSha(p, &configuration.Configuration{}, nil); got != "" {
 			t.Fatalf("got %q", got)
 		}
 		empty := &platform.ResolutionAnchor{Ref: "main"}
-		if got, _ := platformAnalyzedSha(p, &configuration.Configuration{}, empty); got != "" {
+		if got, _, _ := platformAnalyzedSha(p, &configuration.Configuration{}, empty); got != "" {
 			t.Fatalf("got %q", got)
 		}
 	})
 }
 
-// TestReportPlatformOutcome covers the end-of-run line. A full report is over
-// a hundred lines, so the pre-collection warning scrolls off screen and what
-// remains is an ordinary-looking verdict produced without the project's
-// policies. Repeating it last is what stops someone acting on that.
+// TestReportPlatformOutcome covers the end-of-run line. It is the backstop
+// for a run that reaches the publish tail with no context: it must name the
+// cause and say what the run therefore evaluated - nothing - rather than
+// letting a reader assume a local fallback produced the report above it.
 func TestReportPlatformOutcome(t *testing.T) {
 	t.Run("standalone prints nothing", func(t *testing.T) {
 		if out := captureStderr(t, func() { reportPlatformOutcome(nil) }); strings.TrimSpace(out) != "" {
@@ -295,7 +521,7 @@ func TestReportPlatformOutcome(t *testing.T) {
 		for _, want := range []string{
 			"did NOT engage",             // that it happened
 			"not the attributed project", // the underlying cause, verbatim
-			"policies were applied",      // what it cost the run
+			"evaluated nothing",          // what it cost the run
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("output missing %q:\n%s", want, out)
@@ -392,4 +618,39 @@ func TestCheckoutGateSeparatesTwoQuestions(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestApplyNoShaReason pins the join between platformAnalyzedSha's withheld
+// sha and the describe output (bot review of PR 602): the reason lands only
+// on a resolution that is unavailable BECAUSE no sha was handed over, that
+// is a divergent digest with nothing to resolve at. A matching digest whose
+// snapshot carries no merged config is unavailable for its own reason and
+// keeps it: that run never needed a sha, so the fork says nothing about it.
+func TestApplyNoShaReason(t *testing.T) {
+	t.Run("a divergent, unavailable resolution takes the fork reason", func(t *testing.T) {
+		cfg := &platform.ConfigResolution{Source: platform.SourceUnavailable, Reason: platform.ReasonResolutionUnavailable, Digest: platform.DigestDiverged}
+		applyNoShaReason(cfg, platform.ReasonForkPipeline)
+		if cfg.Reason != platform.ReasonForkPipeline {
+			t.Fatalf("reason = %q, want the fork reason", cfg.Reason)
+		}
+	})
+	t.Run("a matching digest with an empty merged config keeps its own reason", func(t *testing.T) {
+		cfg := &platform.ConfigResolution{Source: platform.SourceUnavailable, Reason: platform.ReasonResolutionUnavailable, Digest: platform.DigestMatch}
+		applyNoShaReason(cfg, platform.ReasonForkPipeline)
+		if cfg.Reason != platform.ReasonResolutionUnavailable {
+			t.Fatalf("reason = %q, want the resolution's own reason: no sha was needed", cfg.Reason)
+		}
+	})
+	t.Run("a resolved configuration and an empty reason change nothing", func(t *testing.T) {
+		cfg := &platform.ConfigResolution{Source: platform.SourceSnapshot, Digest: platform.DigestMatch}
+		applyNoShaReason(cfg, platform.ReasonForkPipeline)
+		if cfg.Reason != "" {
+			t.Fatalf("reason = %q, want none on a resolved configuration", cfg.Reason)
+		}
+		cfg = &platform.ConfigResolution{Source: platform.SourceUnavailable, Reason: platform.ReasonResolutionUnavailable, Digest: platform.DigestDiverged}
+		applyNoShaReason(cfg, "")
+		if cfg.Reason != platform.ReasonResolutionUnavailable {
+			t.Fatalf("reason = %q, want it untouched by an empty reason", cfg.Reason)
+		}
+	})
 }

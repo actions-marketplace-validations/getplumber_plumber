@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/getplumber/plumber/capability/capdecl"
 	defaultconfig "github.com/getplumber/plumber/defaultConfig"
 	"github.com/getplumber/plumber/utils"
 	"github.com/sirupsen/logrus"
@@ -28,7 +29,7 @@ const maxConfigFileBytes = 2 << 20 // 2 MiB
 // When adding a new control, add its entry here to enable validation.
 var validControlSchema = map[string][]string{
 	"containerImageMustNotUseForbiddenTags": {
-		"enabled", "tags", "containerImagesMustBePinnedByDigest",
+		"enabled", "tags", "containerImagesMustBePinnedByDigest", "exemptImages",
 	},
 	"containerImageMustComeFromAuthorizedSources": {
 		"enabled", "trustedUrls", "trustDockerHubOfficialImages", "includePlumberDefaults",
@@ -37,6 +38,9 @@ var validControlSchema = map[string][]string{
 		"enabled", "namePatterns", "defaultMustBeProtected",
 		"allowForcePush", "codeOwnerApprovalRequired",
 		"minMergeAccessLevel", "minPushAccessLevel",
+	},
+	"tagMustBeProtected": {
+		"enabled", "namePatterns", "requireCreationRestricted",
 	},
 	"mergeRequestApprovalRulesMustRequireMinimumApprovals": {
 		"enabled", "minimumRequiredApprovals",
@@ -53,7 +57,14 @@ var validControlSchema = map[string][]string{
 		"enabled", "mergeMethod", "squashOption", "mergePipelinesEnabled",
 		"mergeTrainsEnabled", "allowMergeOnSkippedPipeline",
 		"resolveOutdatedDiffDiscussions", "printingMergeRequestLinkEnabled",
-		"removeSourceBranchAfterMerge",
+		"removeSourceBranchAfterMerge", "pipelinesMustSucceed", "allThreadsMustBeResolved",
+	},
+	"jobsMustRunOnAuthorizedRunners": {
+		"enabled", "appliesTo", "authorizedRunners", "forbiddenLabels", "forbidGithubOrGitlabHostedRunners",
+	},
+	"numberOfProjectMembersMustRespectQuota": {
+		"enabled", "ownerMin", "ownerMax", "maintainerMin", "maintainerMax",
+		"developerMin", "developerMax", "totalMin", "totalMax",
 	},
 	"cicdVariablesMustBeProtected": {
 		"enabled",
@@ -81,6 +92,12 @@ var validControlSchema = map[string][]string{
 	},
 	"pipelineMustIncludeTemplate": {
 		"enabled", "required", "requiredGroups",
+	},
+	"componentMustComeFromAuthorizedSources": {
+		"enabled", "trustedComponents", "trustSameGroupComponents", "trustSameInstanceComponents", "trustGitlabOfficialComponents",
+	},
+	"functionMustComeFromAuthorizedSources": {
+		"enabled", "trustedFunctions", "trustSameGroupFunctions",
 	},
 	"pipelineMustNotEnableDebugTrace": {
 		"enabled", "forbiddenVariables",
@@ -125,6 +142,9 @@ var validControlSchema = map[string][]string{
 	"workflowsMustDeclarePermissions": {
 		"enabled",
 	},
+	"workflowsMustBeValid": {
+		"enabled",
+	},
 	"reusableWorkflowsMustNotInheritSecrets": {
 		"enabled",
 	},
@@ -140,14 +160,17 @@ var validControlSchema = map[string][]string{
 	"actionRefsMustExistUpstream": {
 		"enabled",
 	},
+	"workflowLockfileMustListReferences": {
+		"enabled",
+	},
 	"actionsMustNotCarryKnownCVEs": {
 		"enabled",
 	},
 	"actionsMustNotExecuteMutableRemoteCode": {
 		"enabled",
 	},
-	"releaseWorkflowsMustNotRestoreUntrustedCache": {
-		"enabled", "publishActions", "cacheActions", "publishScriptPatterns", "publishScriptExcludePatterns", "allowedJobs",
+	"untrustedTriggersMustNotWriteCache": {
+		"enabled", "exemptWorkflows", "exemptJobs",
 	},
 	"workflowMustIncludeRequiredActions": {
 		"enabled", "required", "requiredGroups",
@@ -163,9 +186,17 @@ func validControlNames() []string {
 	return keys
 }
 
-// ValidControlNames returns all known control names from the configuration schema.
+// topLevelConfigControls are controls configured by a top-level key of
+// .plumber.yaml instead of a block under gitlab.controls or github.controls
+// (mise-en-place: the `mise:` block, #254). They are not
+// valid keys under a provider's controls, but they are valid control names
+// for --controls and --skip-controls.
+var topLevelConfigControls = []string{"mise-en-place"}
+
+// ValidControlNames returns every known control name: the ones configured
+// under a provider's controls and the ones configured by a top-level key.
 func ValidControlNames() []string {
-	names := validControlNames()
+	names := append(validControlNames(), topLevelConfigControls...)
 	sort.Strings(names)
 	return names
 }
@@ -214,18 +245,49 @@ type PlumberConfig struct {
 	// GitHub provider section (v2 schema). Same shape as GitLab.
 	GitHub *ProviderConfig `yaml:"github,omitempty"`
 
+	// Mise configures the mise checks of mise-en-place
+	// (#254). It is top level because it does not depend on the provider:
+	// the same block applies to a GitHub or a GitLab repository. Missing
+	// or `enabled: false` turns the checks off.
+	Mise *MiseConfig `yaml:"mise,omitempty"`
+
 	// Controls configuration (legacy v1 schema, top-level).
 	// After a v2 load this is the zero value; after a v1 load convertV1ToV2
 	// moves these into GitLab.Controls and clears this field.
 	Controls ControlsConfig `yaml:"controls,omitempty"`
 
-	// Raw is the verbatim text of the config that produced this run, captured
-	// at load. The self-describing `plumberConfig` block in the JSON report
-	// parses it into a structured object (the verbatim text is never shipped).
-	// Not serialized into the config itself.
+	// Capabilities holds the user's pipeline capabilities for a standalone run (spec 4.2
+	// of the pipeline capabilities design, revised 2026-10-17, in the Plumber monorepo):
+	// a capability name and the recognizers that reveal it, the same schema the platform
+	// serves through /context in platform mode (where this field is ignored: the served
+	// list is the configuration, spec 4.6). Nil when the file carries no capabilities key.
+	//
+	// It is kept as the raw YAML value, not decoded into capdecl.Declaration here, so the
+	// configuration load never fails on it (a wrong type, a map instead of a list) and
+	// never half applies it (a typo key this lenient whole-file decode would drop): the
+	// CLI decodes it strictly (capdecl.DecodeYAML) and checks its bounds (capdecl.Validate)
+	// when it builds the effective list (provider.CapabilitiesOf), falling back to the
+	// built-in list with one warning when either fails. The value round-trips through
+	// yaml.Marshal, so the extends overlay and a re-encoded config keep it as written.
+	Capabilities interface{} `yaml:"capabilities,omitempty"`
+
+	// Raw is the text that produced this run's effective config, captured at
+	// load. In overlay mode (`extends: plumber:default`) this is the
+	// resolved (merged) YAML, not the bytes of the file on disk (see
+	// FileBytes for that). The self-describing `plumberConfig` block in the
+	// JSON report parses it into a structured object (the verbatim text is
+	// never shipped). Not serialized into the config itself.
 	Raw string `yaml:"-"`
-	// Source is the path the config was loaded from, or "default" when no
-	// file was present and the embedded default was used. Not serialized.
+	// FileBytes is the exact bytes read from disk (LoadPlumberConfig) or
+	// passed in (LoadPlumberConfigFromBytes), captured before any overlay
+	// resolution. Unlike Raw, it never carries the merged overlay content, so
+	// it is what a sha256 hash of the committed file must be compared
+	// against. Not serialized into the config itself, and excluded from JSON
+	// as a defense against ever shipping it through a generic marshal.
+	FileBytes []byte `yaml:"-" json:"-"`
+	// Source is the path the config was loaded from, or the
+	// builtinDefaultConfigSource sentinel ("built-in default") when no file
+	// was present and the embedded default was used. Not serialized.
 	Source string `yaml:"-"`
 }
 
@@ -289,6 +351,11 @@ type ControlsConfig struct {
 	// BranchMustBeProtected control configuration
 	BranchMustBeProtected *BranchProtectionControlConfig `yaml:"branchMustBeProtected,omitempty"`
 
+	// TagMustBeProtected control configuration: release tag patterns must
+	// be immutable (update and deletion blocked) with creation restricted
+	// (ISSUE-510).
+	TagMustBeProtected *TagProtectionControlConfig `yaml:"tagMustBeProtected,omitempty"`
+
 	// MergeRequestApprovalRulesMustRequireMinimumApprovals control
 	// configuration (GitLab only). Flags approval rules covering all
 	// protected branches that require fewer approvals than the configured
@@ -324,6 +391,18 @@ type ControlsConfig struct {
 	// expectations for exact equality (ISSUE-506).
 	MergeRequestSettingsMustBeCompliant *MRSettingsControlConfig `yaml:"mergeRequestSettingsMustBeCompliant,omitempty"`
 
+	// NumberOfProjectMembersMustRespectQuota control configuration (GitLab
+	// only). Flags a role whose member count falls outside its configured
+	// bounds (ISSUE-507). Every bound is optional; an unset bound asserts
+	// nothing.
+	NumberOfProjectMembersMustRespectQuota *ProjectMemberQuotaControlConfig `yaml:"numberOfProjectMembersMustRespectQuota,omitempty"`
+
+	// JobsMustRunOnAuthorizedRunners control configuration (GitLab +
+	// GitHub). Jobs in scope (by default the ones that read secrets, the
+	// secrets_access capability) must ask for an authorized runner: GitLab
+	// tags, GitHub runs-on labels and group (ISSUE-511, ISSUE-512).
+	JobsMustRunOnAuthorizedRunners *AuthorizedRunnersControlConfig `yaml:"jobsMustRunOnAuthorizedRunners,omitempty"`
+
 	// ProjectMustHaveSecurityPolicySource control configuration (GitLab only).
 	// Requires the project to link the expected GitLab security policy project
 	// (ISSUE-601). Requires GitLab Ultimate.
@@ -351,6 +430,12 @@ type ControlsConfig struct {
 
 	// PipelineMustIncludeTemplate control configuration
 	PipelineMustIncludeTemplate *RequiredTemplatesControlConfig `yaml:"pipelineMustIncludeTemplate,omitempty"`
+
+	// ComponentMustComeFromAuthorizedSources control configuration
+	ComponentMustComeFromAuthorizedSources *ComponentAuthorizedSourcesControlConfig `yaml:"componentMustComeFromAuthorizedSources,omitempty"`
+
+	// FunctionMustComeFromAuthorizedSources control configuration
+	FunctionMustComeFromAuthorizedSources *FunctionAuthorizedSourcesControlConfig `yaml:"functionMustComeFromAuthorizedSources,omitempty"`
 
 	// PipelineMustNotEnableDebugTrace control configuration
 	PipelineMustNotEnableDebugTrace *DebugTraceControlConfig `yaml:"pipelineMustNotEnableDebugTrace,omitempty"`
@@ -409,6 +494,10 @@ type ControlsConfig struct {
 	// Config-free; toggle via `enabled`.
 	WorkflowsMustDeclarePermissions *EnabledOnlyControlConfig `yaml:"workflowsMustDeclarePermissions,omitempty"`
 
+	// WorkflowsMustBeValid control configuration (GitHub Actions only).
+	// Config-free; toggle via `enabled`.
+	WorkflowsMustBeValid *EnabledOnlyControlConfig `yaml:"workflowsMustBeValid,omitempty"`
+
 	// ReusableWorkflowsMustNotInheritSecrets control configuration (GitHub Actions only).
 	// Config-free; toggle via `enabled`.
 	ReusableWorkflowsMustNotInheritSecrets *EnabledOnlyControlConfig `yaml:"reusableWorkflowsMustNotInheritSecrets,omitempty"`
@@ -442,6 +531,14 @@ type ControlsConfig struct {
 	// Config-free; toggle via `enabled`.
 	ActionRefsMustExistUpstream *EnabledOnlyControlConfig `yaml:"actionRefsMustExistUpstream,omitempty"`
 
+	// WorkflowLockfileMustListReferences control configuration (GitHub
+	// Actions only). Flags a remote action of a workflow the workflow
+	// lockfile lists, used in the workflow or in a `./` or `$/` composite
+	// action of the repository, that the workflow's lockfile entry does
+	// not list: the runner refuses the run or fails the step. Reads the
+	// files only. Config-free; toggle via `enabled`.
+	WorkflowLockfileMustListReferences *EnabledOnlyControlConfig `yaml:"workflowLockfileMustListReferences,omitempty"`
+
 	// ActionsMustNotCarryKnownCVEs control configuration (GitHub Actions
 	// only). Flags `uses: owner/repo@ref` references whose upstream
 	// repository carries at least one published advisory in GitHub's
@@ -458,11 +555,10 @@ type ControlsConfig struct {
 	// `enabled`.
 	ActionsMustNotExecuteMutableRemoteCode *EnabledOnlyControlConfig `yaml:"actionsMustNotExecuteMutableRemoteCode,omitempty"`
 
-	// ReleaseWorkflowsMustNotRestoreUntrustedCache control configuration (GitHub
-	// Actions only). Flags a release/publish job that restores a build cache
-	// whose key is not scoped to the release ref, so a PR-populated cache can be
-	// injected into the published output. Config-free; toggle via `enabled`.
-	ReleaseWorkflowsMustNotRestoreUntrustedCache *CachePoisoningControlConfig `yaml:"releaseWorkflowsMustNotRestoreUntrustedCache,omitempty"`
+	// UntrustedTriggersMustNotWriteCache control configuration (GitHub
+	// Actions only). Flags a job granted cache write (cache-mode: write or
+	// write-only) on an event GitHub restricts to read-only cache access.
+	UntrustedTriggersMustNotWriteCache *CacheWriteControlConfig `yaml:"untrustedTriggersMustNotWriteCache,omitempty"`
 
 	// WorkflowMustIncludeRequiredActions control configuration (GitHub
 	// Actions only). The GitHub counterpart of
@@ -485,21 +581,21 @@ type EnabledOnlyControlConfig struct {
 
 // SecurityPolicyControlConfig configures the GitLab security-policy-project
 // linkage check (ISSUE-601). GitLab-only, requires Ultimate. When
-// ExpectedProjectId is set, the linked policy project must be exactly that
+// ExpectedProjectID is set, the linked policy project must be exactly that
 // project. When it is unset, any linked policy project passes and the control
 // fails only when none is linked.
 type SecurityPolicyControlConfig struct {
 	// Enabled controls whether this check runs.
 	Enabled *bool `yaml:"enabled,omitempty"`
 
-	// ExpectedProjectId is the numeric GitLab project ID the security policy
+	// ExpectedProjectID is the numeric GitLab project ID the security policy
 	// project must match. Unset => require only that some policy project is
 	// linked.
-	ExpectedProjectId *int `yaml:"expectedProjectId,omitempty"`
+	ExpectedProjectID *int `yaml:"expectedProjectId,omitempty"`
 
 	// ExpectedProjectPath is the full path (namespace/project) the linked
 	// security policy project must match — a human-friendly alternative to the
-	// numeric ID, compared case-insensitively. Ignored when ExpectedProjectId is
+	// numeric ID, compared case-insensitively. Ignored when ExpectedProjectID is
 	// also set (the ID is authoritative). Unset (and no ID) => require only that
 	// some policy project is linked.
 	ExpectedProjectPath *string `yaml:"expectedProjectPath,omitempty"`
@@ -547,68 +643,24 @@ func (c *ActionsPinnedByShaControlConfig) IsEnabled() bool {
 	return *c.Enabled
 }
 
-// CachePoisoningControlConfig configures the release cache-poisoning
-// check (ISSUE-705). The action and script INVENTORIES are configurable
-// so an org can add its own publish actions, cache actions, or publish
-// commands without a plumber release. The built-in cache SEMANTICS
-// (which setup-* actions cache by default vs on opt-in, and the
-// github.ref* scope tokens) stay in code — that is GitHub behaviour, not
-// org policy.
-type CachePoisoningControlConfig struct {
+// CacheWriteControlConfig configures the untrusted-trigger cache write
+// check (ISSUE-705). An exempted workflow or job is accepted risk: the
+// check skips it and the output lists it.
+type CacheWriteControlConfig struct {
 	// Enabled controls whether this check runs.
 	Enabled *bool `yaml:"enabled,omitempty"`
 
-	// PublishActions are `uses:` owner/repo prefixes that mark a job as
-	// release intent (running one restores into a published build).
-	PublishActions []string `yaml:"publishActions,omitempty"`
+	// ExemptWorkflows are glob patterns matched against the workflow file
+	// name (e.g. `triage.yml`); every job of a matching workflow is exempt.
+	ExemptWorkflows []string `yaml:"exemptWorkflows,omitempty"`
 
-	// CacheActions is the full inventory of cache-restoring actions with
-	// their per-action semantics. The rego is a pure engine over this
-	// list — nothing about which actions cache (or how) is hardcoded.
-	CacheActions []CacheActionSpec `yaml:"cacheActions,omitempty"`
-
-	// PublishScriptPatterns are regexes matched against `run:` scripts to
-	// mark a job as release intent (e.g. `cargo publish`).
-	PublishScriptPatterns []string `yaml:"publishScriptPatterns,omitempty"`
-
-	// PublishScriptExcludePatterns are regexes that veto a
-	// PublishScriptPatterns match on the same `run:` block —
-	// verification-only forms that never publish (e.g.
-	// `npm publish --dry-run`, gradle `publishToMavenLocal`).
-	PublishScriptExcludePatterns []string `yaml:"publishScriptExcludePatterns,omitempty"`
-
-	// AllowedJobs are glob patterns matched against the namespaced job
-	// name (`<workflow>/<job>`). A job that matches is exempt from this
-	// control — the escape hatch for reviewed/accepted release jobs.
-	AllowedJobs []string `yaml:"allowedJobs,omitempty"`
-}
-
-// CacheActionSpec describes one cache-restoring action and when it
-// actually restores a cache. Mode is "always" (restores whenever
-// present), "default" (restores unless DisableInput holds DisableValue),
-// or "opt-in" (restores only when EnableInput names a manager).
-type CacheActionSpec struct {
-	// Action is the `uses:` owner/repo prefix (e.g. "actions/setup-go").
-	Action string `yaml:"action"`
-	// Mode is "always", "default", or "opt-in".
-	Mode string `yaml:"mode"`
-	// DisableInput / DisableValue apply to mode "default": the action's
-	// `with:` input whose value turns caching off (e.g. cache=false for
-	// setup-go, cache-disabled=true for setup-gradle).
-	DisableInput string `yaml:"disableInput,omitempty"`
-	DisableValue *bool  `yaml:"disableValue,omitempty"`
-	// EnableInput applies to mode "opt-in": the `with:` input that, when
-	// set to a package manager, turns caching on (e.g. cache=npm).
-	EnableInput string `yaml:"enableInput,omitempty"`
-	// EnableContains additionally requires EnableInput's value to contain
-	// this substring (case-insensitive) for the cache to count as active —
-	// e.g. build-push-action restores a GitHub Actions cache only when
-	// cache-from contains "type=gha".
-	EnableContains string `yaml:"enableContains,omitempty"`
+	// ExemptJobs are glob patterns matched against the namespaced job name
+	// (`<workflow>/<job>`, e.g. `triage/label`).
+	ExemptJobs []string `yaml:"exemptJobs,omitempty"`
 }
 
 // IsEnabled reports whether the control is enabled.
-func (c *CachePoisoningControlConfig) IsEnabled() bool {
+func (c *CacheWriteControlConfig) IsEnabled() bool {
 	if c == nil || c.Enabled == nil {
 		return false
 	}
@@ -682,6 +734,13 @@ type ImageForbiddenTagsControlConfig struct {
 	// ContainerImagesMustBePinnedByDigest when true, ALL images must use immutable digest references.
 	// Takes precedence over the forbidden tags list — any image not pinned by digest is flagged.
 	ContainerImagesMustBePinnedByDigest *bool `yaml:"containerImagesMustBePinnedByDigest,omitempty"`
+
+	// ExemptImages lists images (registry/name, no tag or digest; glob
+	// patterns as in trustedUrls) that neither the forbidden-tag nor the
+	// digest check judges while they use one of Tags; on any other tag they
+	// are checked as usual. Docker Hub spellings are equivalent: `debian`
+	// also matches `docker.io/library/debian`.
+	ExemptImages []string `yaml:"exemptImages,omitempty"`
 }
 
 // IsPinnedByDigestRequired returns whether all images must be pinned by digest
@@ -710,7 +769,6 @@ type ImageAuthorizedSourcesControlConfig struct {
 	IncludePlumberDefaults *bool `yaml:"includePlumberDefaults,omitempty"`
 }
 
-// BranchProtectionControlConfig configuration for the branch protection control
 // MRApprovalRulesMinApprovalsControlConfig configures the GitLab
 // merge-request approval-rules minimum-approvals check (ISSUE-502).
 // GitLab-only.
@@ -737,6 +795,191 @@ func (c *MRApprovalRulesMinApprovalsControlConfig) IsEnabled() bool {
 		return false
 	}
 	return *c.Enabled
+}
+
+// ProjectMemberQuotaControlConfig configures the GitLab project member quota
+// check (ISSUE-507). GitLab-only.
+//
+// Counts come from GET /projects/:id/members/all: everyone with effective
+// access, each user once at their highest level, access-token bots excluded.
+// Owner is level 50, Maintainer 40, Developer 30; Total is every non-bot
+// member at any level. Bounds are inclusive and every bound is optional: a
+// nil bound asserts nothing, so `totalMax: 20` alone is a complete
+// configuration. The keys are the v1 platform's, unchanged, so a v1 policy
+// maps onto this block 1:1.
+type ProjectMemberQuotaControlConfig struct {
+	// Enabled controls whether this check runs.
+	Enabled *bool `yaml:"enabled,omitempty"`
+
+	OwnerMin      *int `yaml:"ownerMin,omitempty"`
+	OwnerMax      *int `yaml:"ownerMax,omitempty"`
+	MaintainerMin *int `yaml:"maintainerMin,omitempty"`
+	MaintainerMax *int `yaml:"maintainerMax,omitempty"`
+	DeveloperMin  *int `yaml:"developerMin,omitempty"`
+	DeveloperMax  *int `yaml:"developerMax,omitempty"`
+	TotalMin      *int `yaml:"totalMin,omitempty"`
+	TotalMax      *int `yaml:"totalMax,omitempty"`
+}
+
+// IsEnabled reports whether the control is enabled. Returns false when the
+// wrapper or the field is nil, the same convention as every other IsEnabled().
+func (c *ProjectMemberQuotaControlConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return false
+	}
+	return *c.Enabled
+}
+
+// validateBounds rejects a negative bound and a min above its max AT CONFIG
+// LOAD. A negative maximum would flag every project and an inverted pair
+// would flag every count, both deterministic but never what the operator
+// meant; refusing the file is the honest answer (spec 4.2).
+func (c *ProjectMemberQuotaControlConfig) validateBounds() error {
+	if c == nil {
+		return nil
+	}
+	type pair struct {
+		minName, maxName string
+		min, max         *int
+	}
+	pairs := []pair{
+		{"ownerMin", "ownerMax", c.OwnerMin, c.OwnerMax},
+		{"maintainerMin", "maintainerMax", c.MaintainerMin, c.MaintainerMax},
+		{"developerMin", "developerMax", c.DeveloperMin, c.DeveloperMax},
+		{"totalMin", "totalMax", c.TotalMin, c.TotalMax},
+	}
+	for _, p := range pairs {
+		// A slice, not a map: the first error reported must be the same on
+		// every run (min, then max, in the pair order above).
+		named := []struct {
+			name string
+			v    *int
+		}{{p.minName, p.min}, {p.maxName, p.max}}
+		for _, n := range named {
+			if n.v != nil && *n.v < 0 {
+				return fmt.Errorf("numberOfProjectMembersMustRespectQuota.%s: must be at least 0 (got %d)", n.name, *n.v)
+			}
+		}
+		if p.min != nil && p.max != nil && *p.min > *p.max {
+			return fmt.Errorf("numberOfProjectMembersMustRespectQuota: %s (%d) exceeds %s (%d)", p.minName, *p.min, p.maxName, *p.max)
+		}
+	}
+	return nil
+}
+
+// DefaultRunnerRuleCapability is the capability jobsMustRunOnAuthorizedRunners applies to
+// when appliesTo names none: the jobs that read secrets.
+const DefaultRunnerRuleCapability = "secrets_access"
+
+// AuthorizedRunnersControlConfig configures jobsMustRunOnAuthorizedRunners (ISSUE-511,
+// ISSUE-512), on both providers. A job in scope (AppliesTo) passes when the runner it asks
+// for satisfies at least one AuthorizedRunners entry, asks for no ForbiddenLabels label, and
+// cannot be picked up by a runner GitHub or GitLab.com operates
+// (ForbidGithubOrGitlabHostedRunners). At least one of the three rules must be set: a block
+// with none asserts nothing.
+type AuthorizedRunnersControlConfig struct {
+	// Enabled controls whether this check runs.
+	Enabled *bool `yaml:"enabled,omitempty"`
+	// AppliesTo selects the jobs the rule applies to. Unset: the jobs with the
+	// secrets_access capability.
+	AppliesTo *RunnerRuleScope `yaml:"appliesTo,omitempty"`
+	// AuthorizedRunners are the runners a job may ask for; a job passes when it satisfies
+	// at least one entry.
+	AuthorizedRunners []AuthorizedRunner `yaml:"authorizedRunners,omitempty"`
+	// ForbiddenLabels are globs; a job asking for a label one matches fails, even when an
+	// AuthorizedRunners entry passes it.
+	ForbiddenLabels []string `yaml:"forbiddenLabels,omitempty"`
+	// ForbidGithubOrGitlabHostedRunners fails a job that a runner GitHub or GitLab.com
+	// operates could pick up: every label it asks for is one of theirs (GitHub ubuntu-*,
+	// windows-*, macos-*; GitLab.com saas-*), or, on gitlab.com, it names no tag.
+	ForbidGithubOrGitlabHostedRunners bool `yaml:"forbidGithubOrGitlabHostedRunners,omitempty"`
+}
+
+// RunnerRuleScope selects the jobs jobsMustRunOnAuthorizedRunners applies to: the jobs
+// carrying any of Capabilities, or every job with AllJobs. The two are exclusive.
+type RunnerRuleScope struct {
+	Capabilities []string `yaml:"capabilities,omitempty"`
+	AllJobs      bool     `yaml:"allJobs,omitempty"`
+}
+
+// AuthorizedRunner is one authorized runner. A job satisfies it when it asks for every
+// label of Labels (globs, each matched against the labels the job asks for) and, when Group
+// is set, for a runner group Group matches (a glob; GitHub's `runs-on: {group: ...}`, never
+// satisfied on GitLab). At least one of the two is set.
+type AuthorizedRunner struct {
+	Labels []string `yaml:"labels,omitempty"`
+	Group  string   `yaml:"group,omitempty"`
+}
+
+// IsEnabled reports whether the control is enabled. Returns false when the
+// wrapper or the field is nil, the same convention as every other IsEnabled().
+func (c *AuthorizedRunnersControlConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return false
+	}
+	return *c.Enabled
+}
+
+// ScopeCapabilities returns the capabilities the rule applies to: appliesTo's, else
+// secrets_access. Nil when appliesTo selects every job.
+func (c *AuthorizedRunnersControlConfig) ScopeCapabilities() []string {
+	if c == nil {
+		return nil
+	}
+	if c.AppliesTo != nil {
+		if c.AppliesTo.AllJobs {
+			return nil
+		}
+		if len(c.AppliesTo.Capabilities) > 0 {
+			return c.AppliesTo.Capabilities
+		}
+	}
+	return []string{DefaultRunnerRuleCapability}
+}
+
+// HasRule reports whether at least one of the three rules is set.
+func (c *AuthorizedRunnersControlConfig) HasRule() bool {
+	return c != nil && (len(c.AuthorizedRunners) > 0 || len(c.ForbiddenLabels) > 0 || c.ForbidGithubOrGitlabHostedRunners)
+}
+
+// validate rejects AT CONFIG LOAD what would make the control assert something other than
+// what the operator wrote: appliesTo naming capabilities and allJobs together, an
+// authorized entry with neither labels nor group, a pattern that is not a valid glob (the
+// capability glob dialect: `*`, `?`, `[...]` and `\x` are special, so `$`, `{` and `}` in
+// `runs-on=${{ github.run_id }}` are literal), and an enabled block that sets appliesTo
+// but none of the rules. A block with nothing set at all is left to the config_required
+// lane (IsUnconfigured).
+func (c *AuthorizedRunnersControlConfig) validate() error {
+	if c == nil {
+		return nil
+	}
+	const key = "jobsMustRunOnAuthorizedRunners"
+	if s := c.AppliesTo; s != nil && s.AllJobs && len(s.Capabilities) > 0 {
+		return fmt.Errorf("%s.appliesTo: set capabilities or allJobs, not both", key)
+	}
+	for i, e := range c.AuthorizedRunners {
+		if len(e.Labels) == 0 && e.Group == "" {
+			return fmt.Errorf("%s.authorizedRunners[%d]: set labels, group or both", key, i)
+		}
+		patterns := e.Labels
+		if e.Group != "" {
+			patterns = append(append([]string(nil), patterns...), e.Group)
+		}
+		for _, p := range patterns {
+			if _, err := capdecl.CompileGlob(p); err != nil {
+				return fmt.Errorf("%s.authorizedRunners[%d]: pattern %q is not a valid glob: %v", key, i, p, err)
+			}
+		}
+	}
+	for _, p := range c.ForbiddenLabels {
+		if _, err := capdecl.CompileGlob(p); err != nil {
+			return fmt.Errorf("%s.forbiddenLabels: pattern %q is not a valid glob: %v", key, p, err)
+		}
+	}
+	if c.IsEnabled() && c.AppliesTo != nil && !c.HasRule() {
+		return fmt.Errorf("%s: set at least one of authorizedRunners, forbiddenLabels or forbidGithubOrGitlabHostedRunners", key)
+	}
+	return nil
 }
 
 // MRApprovalSettingsControlConfig configures the GitLab merge-request
@@ -847,6 +1090,14 @@ type MRSettingsControlConfig struct {
 	// RemoveSourceBranchAfterMerge is the expected delete-source-branch-after-
 	// merge default.
 	RemoveSourceBranchAfterMerge *bool `yaml:"removeSourceBranchAfterMerge,omitempty"`
+
+	// PipelinesMustSucceed is the expected "Pipelines must succeed" merge
+	// gate (GitLab: only_allow_merge_if_pipeline_succeeds).
+	PipelinesMustSucceed *bool `yaml:"pipelinesMustSucceed,omitempty"`
+
+	// AllThreadsMustBeResolved is the expected "All threads must be resolved"
+	// merge gate (GitLab: only_allow_merge_if_all_discussions_are_resolved).
+	AllThreadsMustBeResolved *bool `yaml:"allThreadsMustBeResolved,omitempty"`
 }
 
 // IsEnabled reports whether the control is enabled. Returns false when the
@@ -885,6 +1136,58 @@ func (c *MRSettingsControlConfig) validateEnums() error {
 	return nil
 }
 
+// ComponentAuthorizedSourcesControlConfig configuration for the
+// authorized GitLab CI/CD component sources control (ISSUE-414).
+type ComponentAuthorizedSourcesControlConfig struct {
+	// Enabled controls whether this check runs
+	Enabled *bool `yaml:"enabled,omitempty"`
+
+	// TrustedComponents is a manual allowlist of trusted component
+	// source URLs/patterns (supports wildcards), matched against the
+	// server-side-resolved include: component: source, on top of the
+	// dynamic trust options below.
+	TrustedComponents []string `yaml:"trustedComponents,omitempty"`
+
+	// TrustSameGroupComponents trusts components hosted under the
+	// scanned project's root namespace (top-level group) on the same
+	// GitLab instance. Derived dynamically from the pipeline's own
+	// projectPath at scan time — no environment variables involved.
+	// Defaults to true when unset.
+	TrustSameGroupComponents *bool `yaml:"trustSameGroupComponents,omitempty"`
+
+	// TrustSameInstanceComponents trusts any component hosted on the
+	// same GitLab instance as the scanned project, regardless of
+	// namespace. Defaults to false on gitlab.com (a multi-tenant SaaS
+	// host — same-instance is not a trust boundary there) and true on a
+	// self-hosted instance (already inside the org's trust boundary).
+	TrustSameInstanceComponents *bool `yaml:"trustSameInstanceComponents,omitempty"`
+
+	// TrustGitlabOfficialComponents trusts GitLab's own curated component
+	// namespaces on gitlab.com (gitlab.com/components/*,
+	// gitlab.com/gitlab-org/*). Defaults to true when unset.
+	TrustGitlabOfficialComponents *bool `yaml:"trustGitlabOfficialComponents,omitempty"`
+}
+
+// FunctionAuthorizedSourcesControlConfig configuration for the
+// authorized GitLab CI/CD function sources control (ISSUE-415).
+type FunctionAuthorizedSourcesControlConfig struct {
+	// Enabled controls whether this check runs
+	Enabled *bool `yaml:"enabled,omitempty"`
+
+	// TrustedFunctions is a manual allowlist of trusted function source
+	// URLs/patterns (supports wildcards), matched as literal text
+	// against the pipeline's func: reference (only $VAR / ${VAR}
+	// notation is normalized — no variable resolution is performed).
+	TrustedFunctions []string `yaml:"trustedFunctions,omitempty"`
+
+	// TrustSameGroupFunctions trusts function references whose host
+	// matches the scanned GitLab instance and whose path after that
+	// host starts with the scanned project's root namespace. Defaults
+	// to true when unset.
+	TrustSameGroupFunctions *bool `yaml:"trustSameGroupFunctions,omitempty"`
+}
+
+// BranchProtectionControlConfig configuration for the branch protection control
 type BranchProtectionControlConfig struct {
 	// Enabled controls whether this check runs
 	Enabled *bool `yaml:"enabled,omitempty"`
@@ -908,6 +1211,50 @@ type BranchProtectionControlConfig struct {
 	MinPushAccessLevel *int `yaml:"minPushAccessLevel,omitempty"`
 }
 
+// TagProtectionControlConfig configuration for the tag protection control
+type TagProtectionControlConfig struct {
+	// Enabled controls whether this check runs
+	Enabled *bool `yaml:"enabled,omitempty"`
+
+	// NamePatterns is a list of tag name patterns that must be protected
+	// (supports wildcards), each checked on its own. Empty or unset (the
+	// default) requires instead that rules on all tags (a GitHub ruleset
+	// on ~ALL, a GitLab protected tag `*`) protect every tag.
+	NamePatterns []string `yaml:"namePatterns,omitempty"`
+
+	// RequireCreationRestricted, when true (the default), also requires
+	// tag creation to be restricted, on top of update and deletion.
+	RequireCreationRestricted *bool `yaml:"requireCreationRestricted,omitempty"`
+}
+
+// IsEnabled returns whether the control is enabled
+// Returns false if not properly configured
+func (c *TagProtectionControlConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return false
+	}
+	return *c.Enabled
+}
+
+// EffectiveNamePatterns returns the configured tag patterns, or an empty
+// (non-nil) list when namePatterns is unset: empty selects the all-tags
+// check.
+func (c *TagProtectionControlConfig) EffectiveNamePatterns() []string {
+	if c == nil || c.NamePatterns == nil {
+		return []string{}
+	}
+	return c.NamePatterns
+}
+
+// IsCreationRestrictionRequired reports whether tag creation must be
+// restricted. Defaults to true when unset.
+func (c *TagProtectionControlConfig) IsCreationRestrictionRequired() bool {
+	if c == nil || c.RequireCreationRestricted == nil {
+		return true
+	}
+	return *c.RequireCreationRestricted
+}
+
 // HardcodedJobsControlConfig configuration for the hardcoded jobs control
 type HardcodedJobsControlConfig struct {
 	// Enabled controls whether this check runs
@@ -928,7 +1275,8 @@ type IncludesForbiddenVersionsControlConfig struct {
 	// ForbiddenVersions is a list of version patterns considered forbidden (e.g., latest, main, HEAD)
 	ForbiddenVersions []string `yaml:"forbiddenVersions,omitempty"`
 
-	// DefaultBranchIsForbiddenVersion when true, adds the project's default branch to forbidden versions
+	// DefaultBranchIsForbiddenVersion when true, adds the project's default branch to forbidden versions.
+	// Unset means true (ruling R6): read it through IsDefaultBranchForbidden, never through the pointer.
 	DefaultBranchIsForbiddenVersion *bool `yaml:"defaultBranchIsForbiddenVersion,omitempty"`
 }
 
@@ -956,6 +1304,27 @@ type RequiredComponentsControlConfig struct {
 	RequiredGroups [][]string `yaml:"requiredGroups,omitempty"`
 }
 
+// resolveRequiredGroups is the one resolution shared by every control that
+// accepts a requirement either as a boolean expression (`required`) or as
+// DNF groups written out (`requiredGroups`): the two are mutually exclusive,
+// an expression is parsed with ParseRequiredExpression, and errors are
+// prefixed with the control name.
+func resolveRequiredGroups(control, required string, groups [][]string) ([][]string, error) {
+	hasExpression := required != ""
+	hasGroups := len(groups) > 0
+	if hasExpression && hasGroups {
+		return nil, fmt.Errorf("%s: cannot use both 'required' and 'requiredGroups'; use only one", control)
+	}
+	if hasExpression {
+		parsed, err := ParseRequiredExpression(required)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", control, err)
+		}
+		return parsed, nil
+	}
+	return groups, nil
+}
+
 // GetResolvedRequiredGroups returns the effective required groups by resolving
 // either the 'required' expression or the 'requiredGroups' field.
 // Returns an error if both are set or if the expression is invalid.
@@ -963,20 +1332,7 @@ func (c *RequiredComponentsControlConfig) GetResolvedRequiredGroups() ([][]strin
 	if c == nil {
 		return nil, nil
 	}
-	hasExpression := c.Required != ""
-	hasGroups := len(c.RequiredGroups) > 0
-
-	if hasExpression && hasGroups {
-		return nil, fmt.Errorf("pipelineMustIncludeComponent: cannot use both 'required' and 'requiredGroups' — use only one")
-	}
-	if hasExpression {
-		groups, err := ParseRequiredExpression(c.Required)
-		if err != nil {
-			return nil, fmt.Errorf("pipelineMustIncludeComponent: %w", err)
-		}
-		return groups, nil
-	}
-	return c.RequiredGroups, nil
+	return resolveRequiredGroups("pipelineMustIncludeComponent", c.Required, c.RequiredGroups)
 }
 
 // RequiredActionsControlConfig configures the GitHub
@@ -1005,19 +1361,7 @@ func (c *RequiredActionsControlConfig) GetResolvedRequiredGroups() ([][]string, 
 	if c == nil {
 		return nil, nil
 	}
-	hasExpression := c.Required != ""
-	hasGroups := len(c.RequiredGroups) > 0
-	if hasExpression && hasGroups {
-		return nil, fmt.Errorf("workflowMustIncludeRequiredActions: cannot use both 'required' and 'requiredGroups'; use only one")
-	}
-	if hasExpression {
-		groups, err := ParseRequiredExpression(c.Required)
-		if err != nil {
-			return nil, fmt.Errorf("workflowMustIncludeRequiredActions: %w", err)
-		}
-		return groups, nil
-	}
-	return c.RequiredGroups, nil
+	return resolveRequiredGroups("workflowMustIncludeRequiredActions", c.Required, c.RequiredGroups)
 }
 
 // IsEnabled returns whether the control is enabled. Returns false
@@ -1034,8 +1378,11 @@ type DebugTraceControlConfig struct {
 	// Enabled controls whether this check runs
 	Enabled *bool `yaml:"enabled,omitempty"`
 
-	// ForbiddenVariables is a list of CI/CD variable names that must not be set to "true"
-	// Defaults: CI_DEBUG_TRACE, CI_DEBUG_SERVICES
+	// ForbiddenVariables is a list of CI/CD variable names that must not be
+	// set to "true". There is NO built-in default list: the rego denies only
+	// when this list is non-empty, so the control asserts nothing until it is
+	// set (see policies/debug_trace.rego). CI_DEBUG_TRACE and
+	// CI_DEBUG_SERVICES are the typical entries.
 	ForbiddenVariables []string `yaml:"forbiddenVariables,omitempty"`
 }
 
@@ -1144,20 +1491,7 @@ func (c *RequiredTemplatesControlConfig) GetResolvedRequiredGroups() ([][]string
 	if c == nil {
 		return nil, nil
 	}
-	hasExpression := c.Required != ""
-	hasGroups := len(c.RequiredGroups) > 0
-
-	if hasExpression && hasGroups {
-		return nil, fmt.Errorf("pipelineMustIncludeTemplate: cannot use both 'required' and 'requiredGroups' — use only one")
-	}
-	if hasExpression {
-		groups, err := ParseRequiredExpression(c.Required)
-		if err != nil {
-			return nil, fmt.Errorf("pipelineMustIncludeTemplate: %w", err)
-		}
-		return groups, nil
-	}
-	return c.RequiredGroups, nil
+	return resolveRequiredGroups("pipelineMustIncludeTemplate", c.Required, c.RequiredGroups)
 }
 
 // LoadPlumberConfig loads configuration from a file path.
@@ -1227,8 +1561,12 @@ func LoadPlumberConfigFromBytes(data []byte, source string) (*PlumberConfig, str
 	// a self-describing `plumberConfig` block (what produced this grade).
 	// In overlay mode, Raw holds the resolved (merged) YAML so the report
 	// reflects what actually ran, and Extends is cleared since resolution
-	// is now complete.
+	// is now complete. FileBytes keeps the original `data` argument, exactly
+	// as received before overlay resolution ran, so a sha256 hash of it
+	// equals sha256sum of the file on disk even when the config overlays
+	// the built-in default.
 	config.Raw = string(effectiveData)
+	config.FileBytes = data
 	config.Source = source
 	config.Extends = ""
 
@@ -1358,6 +1696,12 @@ func validateControlsConfig(c *ControlsConfig) error {
 	if err := c.MergeRequestSettingsMustBeCompliant.validateEnums(); err != nil {
 		return err
 	}
+	if err := c.NumberOfProjectMembersMustRespectQuota.validateBounds(); err != nil {
+		return err
+	}
+	if err := c.JobsMustRunOnAuthorizedRunners.validate(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1411,6 +1755,42 @@ func (c *ImageAuthorizedSourcesControlConfig) IsIncludePlumberDefaults() bool {
 	return *c.IncludePlumberDefaults
 }
 
+// IsEnabled returns whether the control is enabled
+// Returns false if not properly configured
+func (c *ComponentAuthorizedSourcesControlConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return false
+	}
+	return *c.Enabled
+}
+
+// IsEnabled returns whether the control is enabled
+// Returns false if not properly configured
+func (c *FunctionAuthorizedSourcesControlConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return false
+	}
+	return *c.Enabled
+}
+
+// GetComponentMustComeFromAuthorizedSourcesConfig returns the control configuration
+// Returns nil if not configured
+func (c *PlumberConfig) GetComponentMustComeFromAuthorizedSourcesConfig() *ComponentAuthorizedSourcesControlConfig {
+	if c == nil {
+		return nil
+	}
+	return c.ControlsFor("gitlab").ComponentMustComeFromAuthorizedSources
+}
+
+// GetFunctionMustComeFromAuthorizedSourcesConfig returns the control configuration
+// Returns nil if not configured
+func (c *PlumberConfig) GetFunctionMustComeFromAuthorizedSourcesConfig() *FunctionAuthorizedSourcesControlConfig {
+	if c == nil {
+		return nil
+	}
+	return c.ControlsFor("gitlab").FunctionMustComeFromAuthorizedSources
+}
+
 // GetBranchMustBeProtectedConfig returns the control configuration
 // Returns nil if not configured
 func (c *PlumberConfig) GetBranchMustBeProtectedConfig() *BranchProtectionControlConfig {
@@ -1425,6 +1805,15 @@ func (c *PlumberConfig) GetMergeRequestApprovalRulesMustRequireMinimumApprovalsC
 		return nil
 	}
 	return c.ControlsFor("gitlab").MergeRequestApprovalRulesMustRequireMinimumApprovals
+}
+
+// GetNumberOfProjectMembersMustRespectQuotaConfig returns the control
+// configuration. Returns nil if not configured.
+func (c *PlumberConfig) GetNumberOfProjectMembersMustRespectQuotaConfig() *ProjectMemberQuotaControlConfig {
+	if c == nil {
+		return nil
+	}
+	return c.ControlsFor("gitlab").NumberOfProjectMembersMustRespectQuota
 }
 
 func (c *PlumberConfig) GetMergeRequestApprovalRulesMustCoverAllProtectedBranchesConfig() *EnabledOnlyControlConfig {
@@ -1532,6 +1921,20 @@ func (c *IncludesForbiddenVersionsControlConfig) IsEnabled() bool {
 		return false
 	}
 	return *c.Enabled
+}
+
+// IsDefaultBranchForbidden reports whether the project's default branch
+// counts as a forbidden include version. Unset means true (ruling R6 of
+// the 2026-09-22 issues-page review): an include pinned to the branch
+// that moves under you is what this control exists to catch, so the
+// operator opts OUT of it explicitly rather than opting in. This is the
+// one place the default lives; the schema default and the shipped
+// configs only restate it for a reader.
+func (c *IncludesForbiddenVersionsControlConfig) IsDefaultBranchForbidden() bool {
+	if c == nil || c.DefaultBranchIsForbiddenVersion == nil {
+		return true
+	}
+	return *c.DefaultBranchIsForbiddenVersion
 }
 
 // GetPipelineMustIncludeComponentConfig returns the control configuration
@@ -1771,16 +2174,6 @@ func FindClosestMatch(unknownKey string, validKeys []string) string {
 	return ""
 }
 
-// contains checks if a string is in a slice
-func contains(slice []string, item string) bool {
-	for _, s := range slice {
-		if s == item {
-			return true
-		}
-	}
-	return false
-}
-
 // rawHasTopLevelKey reports whether the raw YAML data has the named
 // key at top level. Used to detect deprecated keys (e.g. "engine") that
 // no longer have a Go-side struct field, so they would otherwise be
@@ -1829,6 +2222,11 @@ func ValidateKnownKeys(data []byte) []string {
 			warnings = append(warnings, validateControlsBlockProvider(controlsRaw, provider)...)
 		}
 	}
+
+	// capabilities: no walk here. The key is decoded strictly when the effective list is
+	// built (provider.CapabilitiesOf, capdecl.DecodeYAML), which names an unknown key in
+	// its one warning; a load-time walk would warn twice, and in platform mode about a key
+	// the run ignores.
 
 	return warnings
 }
@@ -1894,7 +2292,13 @@ func validateControlsBlock(controlsRaw interface{}, pathPrefix string) []string 
 			continue
 		}
 
-		if !contains(knownNames, controlName) {
+		if newName, renamed := RenamedControls[controlName]; renamed {
+			warnings = append(warnings,
+				fmt.Sprintf("Control %q in %s was renamed to %q and is ignored; run \"plumber config migrate\" to rewrite it", controlName, pathPrefix, newName))
+			continue
+		}
+
+		if !slices.Contains(knownNames, controlName) {
 			suggestion := FindClosestMatch(controlName, knownNames)
 			if suggestion != "" {
 				warnings = append(warnings,
@@ -1917,7 +2321,7 @@ func validateControlsBlock(controlsRaw interface{}, pathPrefix string) []string 
 			if !ok {
 				continue
 			}
-			if !contains(validSubKeys, subKey) {
+			if !slices.Contains(validSubKeys, subKey) {
 				suggestion := FindClosestMatch(subKey, validSubKeys)
 				if suggestion != "" {
 					warnings = append(warnings,
@@ -1926,9 +2330,59 @@ func validateControlsBlock(controlsRaw interface{}, pathPrefix string) []string 
 					warnings = append(warnings,
 						fmt.Sprintf("Unknown key %q in control %q (%s)", subKey, controlName, pathPrefix))
 				}
+				continue
+			}
+			if nestedKeys, ok := validControlNestedSchema[controlName][subKey]; ok {
+				warnings = append(warnings, validateNestedKeys(subMap[subKeyRaw], subKey, nestedKeys, controlName, pathPrefix)...)
 			}
 		}
 	}
 
+	return warnings
+}
+
+// validControlNestedSchema lists, per control, the keys of a sub-key whose value is a map
+// or a list of maps. yaml.v2 drops an unknown key there silently, and a typo would change
+// what the control checks (`appliesTo: {alljobs: true}` narrows the scope back to the
+// default; an authorized entry losing its `group` authorizes more than written).
+var validControlNestedSchema = map[string]map[string][]string{
+	"jobsMustRunOnAuthorizedRunners": {
+		"appliesTo":         {"capabilities", "allJobs"},
+		"authorizedRunners": {"labels", "group"},
+	},
+}
+
+// validateNestedKeys warns about each key of value (a map, or a list of maps) that is not
+// one of validKeys; path names it in the warning (`appliesTo`, `authorizedRunners[0]`).
+func validateNestedKeys(value any, path string, validKeys []string, controlName, pathPrefix string) []string {
+	var warnings []string
+	check := func(m map[interface{}]interface{}, at string) {
+		var keys []string
+		for k := range m {
+			if key, ok := k.(string); ok && !slices.Contains(validKeys, key) {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if suggestion := FindClosestMatch(key, validKeys); suggestion != "" {
+				warnings = append(warnings,
+					fmt.Sprintf("Unknown key %q in %s of control %q (%s). Did you mean %q?", key, at, controlName, pathPrefix, suggestion))
+			} else {
+				warnings = append(warnings,
+					fmt.Sprintf("Unknown key %q in %s of control %q (%s)", key, at, controlName, pathPrefix))
+			}
+		}
+	}
+	switch v := value.(type) {
+	case map[interface{}]interface{}:
+		check(v, path)
+	case []interface{}:
+		for i, e := range v {
+			if m, ok := e.(map[interface{}]interface{}); ok {
+				check(m, fmt.Sprintf("%s[%d]", path, i))
+			}
+		}
+	}
 	return warnings
 }

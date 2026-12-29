@@ -35,7 +35,7 @@ package identity
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"slices"
+	"encoding/json"
 	"strings"
 )
 
@@ -88,7 +88,22 @@ import (
 //	   variableName / condition / ecosystem) or on canonical coordinates alone
 //	   ({file, job}, {file}, or the {} singleton). message survives only as
 //	   the backstop for an undeclared code. See docs/FINGERPRINT.md.
-const RecipeVersion = 4
+//	5  (2026-09-16, row 85): ISSUE-406 and ISSUE-409 gain the override
+//	   fingerprint, so a dismissal covers only the override content it was made
+//	   on; every 406/409 finding re-keys.
+//	6  (2026-09-18, row 107): ISSUE-405, ISSUE-408 and ISSUE-417 became
+//	   singletons (one finding per rule evaluation).
+//	7  (2026-10-16, issue #533): ISSUE-705 flags a job granted cache write on
+//	   an untrusted trigger and keys on {file, job}; ISSUE-717 is retired.
+//	8  (2026-10-16, nested actions resolution): the uses-keyed codes, and
+//	   ISSUE-306, gain via as an OPTIONAL key, appended after the declared ones only when
+//	   the finding carries a chain (optionalDeclarations), so every direct
+//	   finding hashes byte for byte as under recipe 7 while two paths to
+//	   one action in one job are two findings. The first optional key of
+//	   the recipe: a declared key always renders a pair (key= when absent),
+//	   an optional key renders none when absent, which is what keeps the
+//	   recipe 7 values of every direct finding.
+const RecipeVersion = 8
 
 // fingerprintLength is how many hex characters of the digest the short
 // fingerprint keeps. 16 hex chars (64 bits) is short enough to read in a CSV
@@ -97,30 +112,9 @@ const RecipeVersion = 4
 const fingerprintLength = 16
 
 // messageKey is the subject key reported when a rule emits none of the
-// structured keys and identity falls back to its prose message. It is not a
-// member of SubjectKeys: a rule cannot select it, only fall back to it.
+// structured keys and identity falls back to its prose message. A rule cannot
+// select it, only fall back to it.
 const messageKey = "message"
-
-// subjectKeys lists the structured payload keys that say what a finding is
-// ABOUT, in priority order. The first one a finding carries wins and every
-// other is ignored, even when present.
-//
-// The order is deliberate: the most specific value wins. If `tag` outranked
-// `link`, every image tagged `latest` in a project would share the subject
-// `tag=latest`, whereas the full reference keeps `grafana/vale:latest` and
-// `nginx:latest` apart.
-var subjectKeys = []string{
-	"uses", "branchName", "includePath", "templatePath", "componentPath",
-	"requiredAction", "image", "serviceImage", "link", "tag", "variableName",
-	"hardcodedJob", "scriptLine", "detail",
-}
-
-// SubjectKeys returns the v3 subject-key priority list.
-//
-// Deprecated: recipe v4 selects identity from per-code declarations
-// (Declared) and never consults this list. Kept one release for external
-// consumers still reading v3-stamped records; remove after that.
-func SubjectKeys() []string { return slices.Clone(subjectKeys) }
 
 // Finding is the view of a finding the recipe reads. The CLI fills it from its
 // own finding type; anything reading Plumber's serialized output builds it with
@@ -175,7 +169,8 @@ type Field struct {
 // its declaration selected, in declared order.
 type Fields struct {
 	Code string `json:"code"`
-	// Selected holds the declared pairs, in declared (= hash) order.
+	// Selected holds the declared pairs, then the optional pairs the finding
+	// carries (recipe 8), in declared (= hash) order.
 	Selected []Field `json:"selected"`
 	// SubjectFromMessage reports that the declaration includes the prose
 	// message, so rewording the rule re-keys this finding.
@@ -185,15 +180,17 @@ type Fields struct {
 }
 
 // Pairs returns the full ordered identity: the code pair first, then the
-// declared pairs. This is what the JSON identity block publishes.
+// declared pairs, then the optional pairs the finding carries (recipe 8).
+// This is what the JSON identity block publishes.
 func (f Fields) Pairs() []Field {
 	return append([]Field{{Key: "code", Value: f.Code}}, f.Selected...)
 }
 
-// Of returns the identity field set of a finding. ok is false only for a
-// codeless finding. A code missing from the declarations table (unreachable
-// while the parity test is green) gets the deterministic backstop: identity
-// is code + message, flagged SubjectFromMessage.
+// Of returns the identity field set of a finding: the declared pairs, then
+// the optional ones (recipe 8) the finding carries a value for. ok is false
+// only for a codeless finding. A code missing from the declarations table
+// (unreachable while the parity test is green) gets the deterministic
+// backstop: identity is code + message, flagged SubjectFromMessage.
 func Of(f Finding) (Fields, bool) {
 	if f.Code == "" {
 		return Fields{}, false
@@ -223,7 +220,31 @@ func Of(f Finding) (Fields, bool) {
 		}
 		out.Selected = append(out.Selected, Field{Key: key, Value: v})
 	}
+	for _, key := range optionalDeclarations[f.Code] {
+		if v := chainValue(f.Data, key); v != "" {
+			out.Selected = append(out.Selected, Field{Key: key, Value: v})
+		}
+	}
 	return out, true
+}
+
+// PlatformHash returns the digest the platform stores as an issue's identity_hash (its own
+// issueident.Hash): sha256 hex over json.Marshal(Of(f).Pairs()), full length, plus the recipe
+// version the fields were selected under. ok is false for a codeless finding. Distinct from
+// Fingerprint (the truncated export identifier over canonical()): the two never had to agree
+// on a hash, only on the field selection, and this function exists so the CLI can match the
+// platform's served dismissed_issues (#447) without a second recipe.
+func PlatformHash(f Finding) (hash string, version int, ok bool) {
+	fields, ok := Of(f)
+	if !ok {
+		return "", 0, false
+	}
+	pairs, err := json.Marshal(fields.Pairs())
+	if err != nil {
+		return "", 0, false
+	}
+	sum := sha256.Sum256(pairs)
+	return hex.EncodeToString(sum[:]), fields.Version, true
 }
 
 // Fingerprint returns the short, line-independent identifier of a finding: the
@@ -247,6 +268,30 @@ func (f Fields) canonical() string {
 		segments = append(segments, p.Key+"="+p.Value)
 	}
 	return strings.Join(segments, "\n")
+}
+
+// chainValue reads an optional key: a string as is, a list of strings (a
+// chain, []any after a JSON round trip) joined with " > ", "" otherwise (a
+// list holding anything but strings included, so a malformed chain never
+// enters the identity).
+func chainValue(data map[string]any, key string) string {
+	switch v := data[key].(type) {
+	case string:
+		return v
+	case []string:
+		return strings.Join(v, " > ")
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, p := range v {
+			s, ok := p.(string)
+			if !ok {
+				return ""
+			}
+			parts = append(parts, s)
+		}
+		return strings.Join(parts, " > ")
+	}
+	return ""
 }
 
 // stringValue reads a non-empty string from a payload bag, tolerating both a

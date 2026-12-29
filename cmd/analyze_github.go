@@ -17,6 +17,16 @@ import (
 
 const githubDotCom = "github.com"
 
+// githubAnalysis and githubAnalysisRemote are test seams over the two GitHub
+// collection entry points, in the same spirit as the seams control/ keeps over
+// the scan itself: replacing one lets a test observe the Configuration
+// collection is handed, which is how the "platform mode is established BEFORE
+// collection" ordering is asserted. Production code never reassigns them.
+var (
+	githubAnalysis       = control.RunGitHubAnalysis
+	githubAnalysisRemote = control.RunGitHubAnalysisRemote
+)
+
 // runGitHubAnalyze handles `plumber analyze` for GitHub-hosted projects.
 // Local-only MVP: walks .github/workflows/*.{yml,yaml} under the detected
 // git repo root, evaluates the embedded Rego policies, and prints /
@@ -67,20 +77,25 @@ func buildGitHubLocalConf(
 	conf.Branch = defaultBranch
 	conf.PlumberConfig = plumberConfig
 	applyControlScope(conf, controlsFilterList, skipControlsList)
-	// API host for the settings/metadata controls. Precedence:
-	//   1. --github-url, if the user passed it explicitly;
-	//   2. otherwise the git remote host, when it is not github.com - this
-	//      is a GitHub Enterprise Server clone, so target its API directly
-	//      (mirrors how the GitLab path auto-uses the remote URL). go-gh
-	//      resolves the matching token (GH_ENTERPRISE_TOKEN / gh auth login
-	//      for that host);
-	//   3. empty -> api.github.com.
+	conf.GithubAPIHost = localGitHubAPIHost(info)
+	return conf
+}
+
+// localGitHubAPIHost is the API host of a local-clone run, for the
+// settings/metadata controls. Precedence:
+//  1. --github-url, if the user passed it explicitly;
+//  2. otherwise the git remote host, when it is not github.com - this
+//     is a GitHub Enterprise Server clone, so target its API directly
+//     (mirrors how the GitLab path auto-uses the remote URL). go-gh
+//     resolves the matching token (GH_ENTERPRISE_TOKEN / gh auth login
+//     for that host);
+//  3. empty -> api.github.com.
+func localGitHubAPIHost(info *utils.GitRemoteInfo) string {
 	apiHost := strings.TrimPrefix(strings.TrimPrefix(githubURL, "https://"), "http://")
 	if apiHost == "" && info.Host != "" && !strings.EqualFold(info.Host, githubDotCom) {
 		apiHost = info.Host
 	}
-	conf.GithubAPIHost = apiHost
-	return conf
+	return apiHost
 }
 
 // buildGitHubRemoteConf is the upstream-fetch counterpart of
@@ -102,6 +117,9 @@ func buildGitHubRemoteConf(
 }
 
 func runGitHubAnalyze(info *utils.GitRemoteInfo, controlsFilterList, skipControlsList []string) error {
+	if err := requireGitHubToken(localGitHubAPIHost(info), false); err != nil {
+		return err
+	}
 	plumberConfig, configPath, err := loadGitHubConfig()
 	if err != nil {
 		return err
@@ -112,15 +130,27 @@ func runGitHubAnalyze(info *utils.GitRemoteInfo, controlsFilterList, skipControl
 	}
 
 	conf := buildGitHubLocalConf(info, plumberConfig, configPath, controlsFilterList, skipControlsList)
-
-	printGitHubAuthBanner(conf.GithubAPIHost, false)
+	defer startGitHubDebugReport(conf, "local")()
+	platformModeNotices(conf)
 
 	p, ok := plumberprovider.Get("github")
 	if !ok {
 		return fmt.Errorf("github provider not registered")
 	}
+	// Platform mode is established BEFORE collection here, not after: what
+	// the platform resolves decides which data lanes collection has to
+	// fetch at all (platform decision row 62). presentResultWithProvider
+	// keeps its own lazy setup for callers that reach it without one.
+	rc, err := setupPlatformMode(p, conf)
+	if err != nil {
+		return err
+	}
+	conf.PlatformRun = rc
+	applyCollectionScope(p, conf)
+	reportPlatformMode(conf.PlatformRun)
+
 	sp := installSpinner(conf)
-	result, err := control.RunGitHubAnalysis(conf)
+	result, err := githubAnalysis(conf)
 	sp.Stop()
 	if err != nil {
 		return fmt.Errorf("analysis failed: %w", err)
@@ -139,6 +169,10 @@ func runGitHubAnalyzeRemote(host, project, ref string, controlsFilterList, skipC
 		return fmt.Errorf("--project must be of the form owner/repo (got %q)", project)
 	}
 	owner, repo := parts[0], parts[1]
+	apiHost := strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
+	if err := requireGitHubToken(apiHost, true); err != nil {
+		return err
+	}
 
 	plumberConfig, configPath, err := loadGitHubConfig()
 	if err != nil {
@@ -149,17 +183,26 @@ func runGitHubAnalyzeRemote(host, project, ref string, controlsFilterList, skipC
 		printBanner()
 	}
 
-	apiHost := strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://")
-	printGitHubAuthBanner(apiHost, true)
-
 	conf := buildGitHubRemoteConf(owner, repo, ref, apiHost, plumberConfig, configPath, controlsFilterList, skipControlsList)
+	defer startGitHubDebugReport(conf, "remote")()
+	platformModeNotices(conf)
 
 	p, ok := plumberprovider.Get("github")
 	if !ok {
 		return fmt.Errorf("github provider not registered")
 	}
+	// Same ordering as the local path: the resolved policy set decides which
+	// lanes collection has to fetch (platform decision row 62).
+	rc, err := setupPlatformMode(p, conf)
+	if err != nil {
+		return err
+	}
+	conf.PlatformRun = rc
+	applyCollectionScope(p, conf)
+	reportPlatformMode(conf.PlatformRun)
+
 	sp := installSpinner(conf)
-	result, err := control.RunGitHubAnalysisRemote(conf, owner, repo, ref)
+	result, err := githubAnalysisRemote(conf, owner, repo, ref)
 	sp.Stop()
 	if err != nil {
 		if errors.Is(err, githubpkg.ErrAuthRequired) {
@@ -170,31 +213,50 @@ func runGitHubAnalyzeRemote(host, project, ref string, controlsFilterList, skipC
 	return presentResultWithProvider(p, nil, result, conf)
 }
 
-// printGitHubAuthBanner emits a one-line stderr banner naming which
-// auth source go-gh will use for this run. Cheap (no network) — pure
-// env-var inspection — and complementary to the postflight skipped-
-// control markers: tells the user up front "this is the credential
-// I'm running with", so a later "ISSUE-505 was skipped because the
-// token lacks Administration:Read" message lands with context.
+// githubTokenSource is a test seam over detectGitHubAuthSource, whose gh CLI
+// fallback can read the real credential of the machine the tests run on.
+var githubTokenSource = detectGitHubAuthSource
+
+// requireGitHubToken stops a GitHub analyze at startup when no token is
+// available (plumber#637): the run reads GitHub through GraphQL, which has
+// no anonymous access. A local clone can still run without the API when
+// PLUMBER_DISABLE_GITHUB_API is set; remote mode reads the workflows
+// themselves through the API, so it always needs a token.
+// PLUMBER_METADATA_TOKEN alone does not count: it only resolves action
+// versions, and the scanned repository is read with the go-gh chain.
+func requireGitHubToken(apiHost string, remote bool) error {
+	if githubTokenSource(apiHost) != "" {
+		return nil
+	}
+	if !remote && githubAPIDisabled() {
+		return nil
+	}
+	return githubpkg.ErrAuthRequired
+}
+
+// githubAPIDisabled reports whether PLUMBER_DISABLE_GITHUB_API is set.
+func githubAPIDisabled() bool {
+	v := os.Getenv(githubpkg.EnvDisableGitHubAPI)
+	return v == "1" || v == "true"
+}
+
+// githubAuthValue names which auth source go-gh will use for this run,
+// the value of the run header's Auth row. Cheap (no network) - pure
+// env-var inspection - and complementary to the postflight skipped-
+// control markers: tells the user "this is the credential I'm running
+// with", so a later "ISSUE-505 was skipped because the token lacks
+// Administration:Read" message lands with context.
 //
-// upstreamFetch=true means the run will fail outright if no auth is
-// resolvable (ErrAuthRequired path). For local-clone runs, "no auth"
-// is a degraded mode rather than a hard error, and the banner says so.
-func printGitHubAuthBanner(apiHost string, upstreamFetch bool) {
-	source := detectGitHubAuthSource(apiHost)
-	switch source {
+// A run without a token stops at startup (requireGitHubToken), so "none"
+// only shows for a local clone run with the GitHub API switched off.
+func githubAuthValue(apiHost string) string {
+	switch source := githubTokenSource(apiHost); source {
 	case "":
-		if upstreamFetch {
-			// runGitHubAnalyzeRemote will surface ErrAuthRequired
-			// almost immediately; banner here would just be noise
-			// before the actionable error.
-			return
-		}
-		fmt.Fprintf(os.Stderr, "GitHub auth: none — running in degraded mode (workflow-content controls only).\n")
-	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN":
-		fmt.Fprintf(os.Stderr, "GitHub auth: %s env var\n", source)
+		return "none, GitHub API disabled (" + githubpkg.EnvDisableGitHubAPI + ")"
 	case "gh":
-		fmt.Fprintf(os.Stderr, "GitHub auth: gh CLI (~/.config/gh)\n")
+		return "gh CLI (~/.config/gh)"
+	default:
+		return source + " env var"
 	}
 }
 

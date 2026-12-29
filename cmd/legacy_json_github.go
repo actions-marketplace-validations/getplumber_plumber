@@ -53,6 +53,8 @@ func buildLegacyResultGitHub(e control.ControlEntry, result *control.AnalysisRes
 		return "pullRequestTargetHeadCheckoutResult", buildPullRequestTargetHeadCheckoutBlock(common, result, findings)
 	case "workflowsMustDeclarePermissions":
 		return "permissionsResult", buildPermissionsBlock(common, result, findings)
+	case "workflowsMustBeValid":
+		return "invalidWorkflowsResult", buildInvalidWorkflowsBlock(common, result, findings)
 	case "workflowMustIncludeRequiredActions":
 		return "requiredActionsResult", buildRequiredActionsBlock(common, pc.ControlsFor("github").WorkflowMustIncludeRequiredActions, result, findings)
 	case "workflowMustNotGrantPermissionsWriteAll":
@@ -67,12 +69,14 @@ func buildLegacyResultGitHub(e control.ControlEntry, result *control.AnalysisRes
 		return "knownVulnerableActionsResult", buildKnownVulnerableActionsBlock(common, result, findings)
 	case "actionsMustNotExecuteMutableRemoteCode":
 		return "mutableRemoteExecResult", buildMutableRemoteExecBlock(common, result, findings)
-	case "releaseWorkflowsMustNotRestoreUntrustedCache":
+	case "untrustedTriggersMustNotWriteCache":
 		return "cachePoisoningResult", buildCachePoisoningBlock(common, result, findings)
 	case "pipelineMustNotEnableDebugTrace":
 		return "debugTraceResult", buildDebugTraceBlockGitHub(common, result, findings)
 	case "pipelineMustNotExecuteUnverifiedScripts":
 		return "unverifiedScriptsResult", buildUnverifiedScriptsBlockGitHub(common, result, findings)
+	case "tagMustBeProtected":
+		return "tagProtectionResult", buildTagProtectionBlock(common, result, findings)
 	}
 	return "", nil
 }
@@ -89,21 +93,50 @@ func statsOf(result *control.AnalysisResult) control.GitHubAnalysisStats {
 
 // buildActionPinningBlock — ISSUE-701. Total = third-party action
 // references in scope (i.e. excluding trustedOwners). Findings are
-// the unpinned subset.
+// the unpinned subset. immutableReleaseRefs lists the tag refs accepted
+// because an immutable release backs the tag, each with the reason it
+// passed (pinnedVia), since no finding carries it.
 func buildActionPinningBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
 	s := statsOf(result)
-	return map[string]any{
+	immutableRefs := make([]map[string]any, 0, len(s.ActionRefsImmutableRelease))
+	for _, r := range s.ActionRefsImmutableRelease {
+		ref := map[string]any{"job": r.Job, "uses": r.Uses, "pinnedVia": r.PinnedVia}
+		if r.Line > 0 {
+			ref["line"] = r.Line
+		}
+		immutableRefs = append(immutableRefs, ref)
+	}
+	block := map[string]any{
 		"issues": projectFindings(_sortedFindings(findings), "job"),
 		"metrics": map[string]any{
-			"actionRefsTotal":    s.ActionRefsTotal,
-			"actionRefsUnpinned": s.ActionRefsUnpinned,
-			"actionRefsExempt":   s.ActionRefsExempt,
+			"actionRefsTotal":            s.ActionRefsTotal,
+			"actionRefsUnpinned":         s.ActionRefsUnpinned,
+			"actionRefsExempt":           s.ActionRefsExempt,
+			"actionRefsImmutableRelease": len(s.ActionRefsImmutableRelease),
 		},
-		"version":   "0.1.0",
-		"ciValid":   c.CiValid,
-		"ciMissing": c.CiMissing,
-		"skipped":   c.Skipped,
+		"immutableReleaseRefs": immutableRefs,
+		"version":              "0.1.0",
+		"ciValid":              c.CiValid,
+		"ciMissing":            c.CiMissing,
+		"skipped":              c.Skipped,
 	}
+	// A branch with a workflow lockfile (#542) also names the file and the
+	// step refs it locks, each with pinnedVia, and counts them. Absent
+	// otherwise, so a report without a lockfile reads exactly as before.
+	if s.WorkflowLockfilePath != "" {
+		lockedRefs := make([]map[string]any, 0, len(s.ActionRefsWorkflowLockfile))
+		for _, r := range s.ActionRefsWorkflowLockfile {
+			ref := map[string]any{"job": r.Job, "uses": r.Uses, "pinnedVia": r.PinnedVia}
+			if r.Line > 0 {
+				ref["line"] = r.Line
+			}
+			lockedRefs = append(lockedRefs, ref)
+		}
+		block["workflowLockfile"] = s.WorkflowLockfilePath
+		block["workflowLockfileRefs"] = lockedRefs
+		block["metrics"].(map[string]any)["actionRefsWorkflowLockfile"] = len(s.ActionRefsWorkflowLockfile)
+	}
+	return block
 }
 
 // buildImageForbiddenTagsBlockGitHub mirrors the GitLab block but
@@ -386,15 +419,17 @@ func buildOverprovisionedSecretsBlock(c legacyCommon, result *control.AnalysisRe
 	}
 }
 
-// buildCachePoisoningBlock — ISSUE-705. One finding per release/publish
-// job that restores a build cache with a key not scoped to the release ref.
+// buildCachePoisoningBlock — ISSUE-705. The jobs granted cache write on an
+// untrusted trigger, and apart the exempted jobs that would have been
+// (accepted risk). The block keeps its historical name.
 func buildCachePoisoningBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
 	s := statsOf(result)
 	return map[string]any{
 		"issues": projectFindings(findings, "job"),
 		"metrics": map[string]any{
-			"workflowsScanned":          s.WorkflowsTotal,
-			"unscopedCacheRestoreFound": len(findings),
+			"workflowsScanned":         s.WorkflowsTotal,
+			"untrustedCacheWriteFound": len(findings),
+			"exemptedJobs":             len(s.CacheWriteExempted),
 		},
 		"version":   "0.1.0",
 		"ciValid":   c.CiValid,
@@ -494,6 +529,27 @@ func buildPermissionsBlock(c legacyCommon, result *control.AnalysisResult, findi
 	}
 }
 
+// buildInvalidWorkflowsBlock - ISSUE-423 (#517). The finding has no job;
+// its identity block and url already carry the file, so issues reads
+// with no job key. The metrics are two separate counts, not a ratio:
+// workflowsTotal counts parsed workflows only (an invalid file never
+// parsed into one, so it is never among them), workflowFilesInvalid
+// counts the invalid files.
+func buildInvalidWorkflowsBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
+	s := statsOf(result)
+	return map[string]any{
+		"issues": projectFindings(findings, ""),
+		"metrics": map[string]any{
+			"workflowsTotal":       s.WorkflowsTotal,
+			"workflowFilesInvalid": s.WorkflowFilesInvalid,
+		},
+		"version":   "0.1.0",
+		"ciValid":   c.CiValid,
+		"ciMissing": c.CiMissing,
+		"skipped":   c.Skipped,
+	}
+}
+
 // buildRequiredActionsBlock builds the ISSUE-417 result block. Per-group requirement
 // satisfaction shape mirrors the GitLab requiredComponentsResult /
 // requiredTemplatesResult blocks so any consumer that already
@@ -575,18 +631,15 @@ func _requiredActionReferenced(required string, result *control.AnalysisResult) 
 	return false
 }
 
+// _actionRefMatches mirrors _ref_matches in policies/required_actions.rego: owner
+// and repository compare without case (ir.ActionName), the path after them
+// keeps its case, and a required name with its own @ref never matches.
 func _actionRefMatches(reference, required string) bool {
-	if reference == "" || required == "" {
+	if reference == "" || required == "" || strings.Contains(required, "@") {
 		return false
 	}
-	normalized := reference
-	if idx := strings.Index(normalized, "@"); idx >= 0 {
-		normalized = normalized[:idx]
-	}
-	if normalized == required {
-		return true
-	}
-	return strings.HasPrefix(normalized, required+"/")
+	name, want := ir.ActionName(reference), ir.ActionName(required)
+	return name == want || strings.HasPrefix(name, want+"/")
 }
 
 // buildExcessivePermissionsBlock — ISSUE-803. Denominator is total

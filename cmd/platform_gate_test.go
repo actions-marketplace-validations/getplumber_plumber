@@ -46,7 +46,7 @@ func TestMaybePushPlatform_GateBlockingFailsWithPolicyDetail(t *testing.T) {
 
 	var err error
 	out := captureStderr(t, func() {
-		err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 
 	var gateErr *PlatformGateError
@@ -82,7 +82,7 @@ func TestMaybePushPlatform_GateBlockingWithoutPolicyDetailStillNamesTheReason(t 
 
 	var err error
 	out := captureStderr(t, func() {
-		err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 
 	var gateErr *PlatformGateError
@@ -138,7 +138,7 @@ func TestMaybePushPlatform_GateBlockingWithoutAnyDetailStaysHonest(t *testing.T)
 
 	var err error
 	out := captureStderr(t, func() {
-		err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 	var gateErr *PlatformGateError
 	if !errors.As(err, &gateErr) {
@@ -156,7 +156,7 @@ func TestMaybePushPlatform_GatePassingDoesNotFail(t *testing.T) {
 	restore := withPlatformTestEnv(t, srv.URL, "tok-123")
 	defer restore()
 
-	if err := maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil); err != nil {
+	if _, err := maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil); err != nil {
 		t.Fatalf("maybePushPlatform = %v, want nil: a non-blocking gate must not fail the run", err)
 	}
 }
@@ -172,7 +172,7 @@ func TestMaybePushPlatform_GateNotEvaluatedFailsOpenWithReason(t *testing.T) {
 
 	var err error
 	out := captureStderr(t, func() {
-		err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 	if err != nil {
 		t.Fatalf("maybePushPlatform = %v, want nil: evaluated:false must fail open", err)
@@ -196,7 +196,7 @@ func TestMaybePushPlatform_MissingGateKeyFailsOpenAsNoVerdict(t *testing.T) {
 
 	var err error
 	out := captureStderr(t, func() {
-		err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 	if err != nil {
 		t.Fatalf("maybePushPlatform = %v, want nil: a missing gate key must fail open", err)
@@ -219,7 +219,7 @@ func TestMaybePushPlatform_UnparseableBodyFailsOpenAsNoVerdict(t *testing.T) {
 
 	var err error
 	out := captureStderr(t, func() {
-		err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 	if err != nil {
 		t.Fatalf("maybePushPlatform = %v, want nil: an unparseable body must fail open", err)
@@ -260,7 +260,7 @@ func TestMaybePushPlatform_ClassDistinguishedFailOpenSentences(t *testing.T) {
 
 			var err error
 			out := captureStderr(t, func() {
-				err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+				_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 			})
 			if err != nil {
 				t.Fatalf("maybePushPlatform = %v, want nil: a remote push failure must never fail the run", err)
@@ -281,7 +281,7 @@ func TestMaybePushPlatform_ClassDistinguishedFailOpenSentences(t *testing.T) {
 
 		var err error
 		out := captureStderr(t, func() {
-			err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+			_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 		})
 		if err != nil {
 			t.Fatalf("maybePushPlatform = %v, want nil: a transport failure must never fail the run", err)
@@ -321,7 +321,7 @@ func TestMaybePushPlatform_ClassDistinguishedFailOpenSentences(t *testing.T) {
 
 		var err error
 		out := captureStderr(t, func() {
-			err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+			_, err = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 		})
 		if err != nil {
 			t.Fatalf("maybePushPlatform = %v, want nil: a 2xx body-read failure must never fail the run", err)
@@ -347,12 +347,50 @@ func TestMaybePushPlatform_SuccessLineUnchangedOnPassingGate(t *testing.T) {
 	defer restore()
 
 	out := captureStderr(t, func() {
-		if err := maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil); err != nil {
+		if _, err := maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil); err != nil {
 			t.Fatalf("maybePushPlatform: %v", err)
 		}
 	})
 	if !strings.Contains(out, "✓ Results pushed to the platform:") {
 		t.Errorf("stderr = %q, want the unchanged push-success line", out)
+	}
+}
+
+// The push response carries the platform's global score beside the gate; the
+// renderer, the badge and the JSON top level read it, so it must be decoded
+// with the gate, and an absent key must stay nil (an older platform), never 0.
+func TestEvaluatePlatformGate_ReturnsVerdictWithGlobalScore(t *testing.T) {
+	body := `{"gate":{"evaluated":true,"blocking":false,"policies":[{"id":"p1","name":"Baseline","enforcement":"report","blocking":false,"live_fail_count":2}]},"global_score":{"letter":"B","points":83}}`
+	v, err := evaluatePlatformGate([]byte(body))
+	if err != nil {
+		t.Fatalf("non-blocking verdict must not error: %v", err)
+	}
+	if v == nil || v.Gate == nil || v.Gate.Evaluated != true || len(v.Gate.Policies) != 1 {
+		t.Fatalf("gate not decoded: %+v", v)
+	}
+	if v.GlobalScore == nil || v.GlobalScore.Letter != "B" || v.GlobalScore.Points != 83 {
+		t.Fatalf("global_score: want B/83, got %+v", v.GlobalScore)
+	}
+
+	noScore := `{"gate":{"evaluated":true,"blocking":false,"policies":[]}}`
+	v2, err := evaluatePlatformGate([]byte(noScore))
+	if err != nil || v2.GlobalScore != nil {
+		t.Fatalf("absent global_score must decode nil, got %+v err %v", v2.GlobalScore, err)
+	}
+
+	blocking := `{"gate":{"evaluated":true,"blocking":true,"policies":[{"id":"p2","name":"Prod","enforcement":"block","blocking":true,"live_fail_count":1}]},"global_score":{"letter":"C","points":60}}`
+	v3, err := evaluatePlatformGate([]byte(blocking))
+	var gateErr *PlatformGateError
+	if !errors.As(err, &gateErr) {
+		t.Fatalf("blocking verdict must return *PlatformGateError, got %v", err)
+	}
+	if v3 == nil || v3.GlobalScore == nil || v3.GlobalScore.Letter != "C" {
+		t.Fatalf("a blocking verdict still carries the decoded response: %+v", v3)
+	}
+
+	v4, err := evaluatePlatformGate([]byte("not json"))
+	if err != nil || v4 == nil || v4.Gate != nil || v4.Unavailable == "" {
+		t.Fatalf("unparseable body: want a verdict with Gate nil and an Unavailable reason, got %+v err %v", v4, err)
 	}
 }
 
@@ -371,11 +409,11 @@ func TestClassifyExecError_PlatformGateError(t *testing.T) {
 	}
 }
 
-// The precedence the plan fixes: a local score-gate failure and a platform
-// gate block can both occur on the same run. The local gate's error stays
-// primary (exit 1, same as before), but the platform gate's job-log line
-// must still have reached stderr - nothing about losing the precedence race
-// may swallow that message.
+// The precedence: a local score-gate failure and a platform gate block can
+// both occur on the same run. A blocking platform verdict IS the run's
+// verdict (row 62), so it stays primary (exit 1) over the local score gate
+// too, but the platform gate's job-log line must still have reached stderr -
+// nothing about winning the precedence race may swallow that message.
 func TestFinalizeRun_LocalGateAndPlatformGateBothPresent(t *testing.T) {
 	srv := gatePushServer(t, http.StatusAccepted, `{"gate":{"evaluated":true,"blocking":true,"policies":[
 		{"id":"p1","name":"team-baseline","enforcement":"block","blocking":true,"live_fail_count":3}
@@ -386,7 +424,7 @@ func TestFinalizeRun_LocalGateAndPlatformGateBothPresent(t *testing.T) {
 
 	var platformErr error
 	out := captureStderr(t, func() {
-		platformErr = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil)
+		_, platformErr = maybePushPlatform(testProvider(t), gateConf(t), &control.AnalysisResult{}, nil, nil)
 	})
 	var gotGateErr *PlatformGateError
 	if !errors.As(platformErr, &gotGateErr) {
@@ -396,15 +434,194 @@ func TestFinalizeRun_LocalGateAndPlatformGateBothPresent(t *testing.T) {
 		t.Fatalf("stderr = %q, want the platform gate's job-log line naming team-baseline (3)", out)
 	}
 
+	// Hand-built for a unit-level precedence pin, not a combination a real
+	// run produces: a linked run never runs the local gate (platformMode
+	// would be true and the local thresholds are ignored), so a live
+	// platform gate error beside a failing local gate exists here only to
+	// state which one finalizeRun must keep.
 	failingGate := complianceSummary{minPoints: 100, score: scoreWithPoints(0), controlCount: 1}
 	result := &control.AnalysisResult{}
 	finalErr := finalizeRun(result, failingGate, platformErr)
 
-	var scoreErr *ScoreGateError
-	if !errors.As(finalErr, &scoreErr) {
-		t.Fatalf("finalizeRun = %v (%T), want the local *ScoreGateError to stay primary", finalErr, finalErr)
+	var finalGateErr *PlatformGateError
+	if !errors.As(finalErr, &finalGateErr) {
+		t.Fatalf("finalizeRun = %v (%T), want the blocking *PlatformGateError to stay primary (row 62)", finalErr, finalErr)
 	}
-	// Both messages are present: the local gate's message via the returned
-	// error (the primary exit reason), and the platform gate's job-log line
-	// already on stderr from the maybePushPlatform call above.
+	// Both messages are present: the platform gate's error (the primary exit
+	// reason) and its job-log line already on stderr from the
+	// maybePushPlatform call above.
+
+	// Spec s4: in platform mode the local gate is inert too, so the same
+	// platform gate error comes back here as well.
+	platformModeGate := failingGate
+	platformModeGate.platformMode = true
+	platformFinalErr := finalizeRun(result, platformModeGate, platformErr)
+	var gotPlatformGateErr *PlatformGateError
+	if !errors.As(platformFinalErr, &gotPlatformGateErr) {
+		t.Fatalf("finalizeRun (platform mode) = %v (%T), want the platform *PlatformGateError", platformFinalErr, platformFinalErr)
+	}
+}
+
+// The platform's own score is a number, not an integer: global_score.points
+// comes back as 60.5 and letter can be null. Decoding it into an int made
+// encoding/json return an UnmarshalTypeError for a field the gate does not
+// need, and the whole verdict was thrown away with it - a blocking gate
+// silently became a fail-open, on the one path that is now the ONLY source
+// of a non-zero exit in platform mode (spec s4).
+func TestEvaluatePlatformGate_TolerantGlobalScoreKeepsTheGate(t *testing.T) {
+	body := `{"gate":{"evaluated":true,"blocking":true,"policies":[{"id":"p1","name":"Prod","enforcement":"block","blocking":true,"live_fail_count":2}]},"global_score":{"letter":null,"points":60.5}}`
+
+	var v *platformVerdict
+	var err error
+	_ = captureStderr(t, func() { v, err = evaluatePlatformGate([]byte(body)) })
+
+	var gateErr *PlatformGateError
+	if !errors.As(err, &gateErr) {
+		t.Fatalf("evaluatePlatformGate = %v, want the blocking *PlatformGateError: a field the gate does not read must not discard the verdict", err)
+	}
+	if v == nil || v.Gate == nil || !v.Gate.Blocking {
+		t.Fatalf("the gate must survive a fractional global score: %+v", v)
+	}
+	// math.Round, the same rounding platformScoreFrom applies on the way out:
+	// 60.5 rounds up to 61.
+	if v.GlobalScore == nil || v.GlobalScore.Points != 61 || v.GlobalScore.Letter != "" {
+		t.Fatalf("global_score = %+v, want points 61 (math.Round of 60.5) and no letter", v.GlobalScore)
+	}
+}
+
+// A null global_score beside a gate is a routine state (the platform has no
+// score for this run yet): the gate is the verdict and stays.
+func TestEvaluatePlatformGate_NullGlobalScoreKeepsTheGate(t *testing.T) {
+	body := `{"gate":{"evaluated":true,"blocking":false,"policies":[]},"global_score":null}`
+
+	v, err := evaluatePlatformGate([]byte(body))
+
+	if err != nil {
+		t.Fatalf("a non-blocking gate must not error: %v", err)
+	}
+	if v == nil || v.Gate == nil || v.Gate.Evaluated != true {
+		t.Fatalf("the gate must survive a null global score: %+v", v)
+	}
+	if v.GlobalScore != nil {
+		t.Fatalf("global_score = %+v, want nil: null is not a score", v.GlobalScore)
+	}
+}
+
+// A body that parsed but carries no gate (an older platform) still carries
+// whatever else it did send. The score is what the badge, the merge-request
+// comment and the JSON top level publish, and throwing it away made them say
+// "score unavailable" for a platform that had just sent one.
+func TestEvaluatePlatformGate_NoGateStillCarriesTheGlobalScore(t *testing.T) {
+	body := `{"global_score":{"letter":"C","points":66}}`
+
+	var v *platformVerdict
+	var err error
+	out := captureStderr(t, func() { v, err = evaluatePlatformGate([]byte(body)) })
+
+	if err != nil {
+		t.Fatalf("no gate must fail open: %v", err)
+	}
+	if v == nil || v.Gate != nil {
+		t.Fatalf("Gate must be nil when the body carries none: %+v", v)
+	}
+	if v.Unavailable != platformGateNoVerdictLine {
+		t.Fatalf("Unavailable = %q, want the no-verdict line", v.Unavailable)
+	}
+	if v.GlobalScore == nil || v.GlobalScore.Letter != "C" || v.GlobalScore.Points != 66 {
+		t.Fatalf("global_score = %+v, want the decoded C/66", v.GlobalScore)
+	}
+	if !strings.Contains(out, platformGateNoVerdictLine) {
+		t.Errorf("stderr = %q, want the no-verdict line", out)
+	}
+}
+
+// A body that does not parse at all carries nothing: no gate, no score, and
+// no invented one.
+func TestEvaluatePlatformGate_UnparseableBodyCarriesNoScore(t *testing.T) {
+	var v *platformVerdict
+	var err error
+	_ = captureStderr(t, func() { v, err = evaluatePlatformGate([]byte("not json")) })
+
+	if err != nil {
+		t.Fatalf("an unparseable body must fail open: %v", err)
+	}
+	if v == nil || v.Gate != nil || v.GlobalScore != nil || v.Unavailable == "" {
+		t.Fatalf("want Gate nil, GlobalScore nil and a reason, got %+v", v)
+	}
+}
+
+// A gate whose OWN fields did not decode is not a verdict, and must never be
+// read as a passing one. encoding/json leaves a mistyped field at its zero
+// value and keeps going, so "blocking":"true" produced a fully-formed gate
+// with Blocking false: a blocking verdict silently became exit 0. The gate is
+// decoded strictly - any error drops it - and the run fails open honestly
+// instead (invariant 5: a let-through that says so, never a fake verdict).
+func TestEvaluatePlatformGate_MalformedGateIsDroppedNotReadAsPassing(t *testing.T) {
+	body := `{"gate":{"evaluated":true,"blocking":"true","policies":[{"id":"p1","name":"Prod","enforcement":"block","blocking":true,"live_fail_count":2}]},"global_score":{"letter":"C","points":66}}`
+
+	var v *platformVerdict
+	var err error
+	out := captureStderr(t, func() { v, err = evaluatePlatformGate([]byte(body)) })
+
+	if err != nil {
+		t.Fatalf("evaluatePlatformGate = %v, want nil: an undecodable gate fails open", err)
+	}
+	if v == nil || v.Gate != nil {
+		t.Fatalf("Gate = %+v, want nil: a half-decoded gate must never be carried", v)
+	}
+	if !platformGatePassed(v) {
+		t.Fatal("a dropped gate is a let-through, not a block")
+	}
+	if v.Unavailable == "" || !strings.Contains(v.Unavailable, "did not decode") {
+		t.Fatalf("Unavailable = %q, want it to say the gate did not decode", v.Unavailable)
+	}
+	if !strings.Contains(out, platformGateNoVerdictLine) || !strings.Contains(out, "did not decode") {
+		t.Errorf("stderr = %q, want the no-verdict line naming the gate decode failure", out)
+	}
+	// The score is a separate field and still decoded fine.
+	if v.GlobalScore == nil || v.GlobalScore.Letter != "C" {
+		t.Errorf("global_score = %+v, want the decoded C/66: only the gate was malformed", v.GlobalScore)
+	}
+}
+
+// The mirror image: a well-formed gate beside a global score that cannot be
+// read. Tolerance applies to the score ONLY, and it means dropping the score,
+// never inventing one: the verdict is the platform's and is returned intact.
+func TestEvaluatePlatformGate_UndecodableGlobalScoreDropsOnlyTheScore(t *testing.T) {
+	body := `{"gate":{"evaluated":true,"blocking":true,"reason":"live failures","policies":[{"id":"p1","name":"Prod","enforcement":"block","blocking":true,"live_fail_count":2}]},"global_score":{"letter":"C","points":"sixty"}}`
+
+	var v *platformVerdict
+	var err error
+	out := captureStderr(t, func() { v, err = evaluatePlatformGate([]byte(body)) })
+
+	var gateErr *PlatformGateError
+	if !errors.As(err, &gateErr) {
+		t.Fatalf("evaluatePlatformGate = %v, want the blocking *PlatformGateError: the gate is well-formed", err)
+	}
+	if v == nil || v.Gate == nil || !v.Gate.Blocking {
+		t.Fatalf("the gate must survive an unreadable global score: %+v", v)
+	}
+	if v.GlobalScore != nil {
+		t.Fatalf("global_score = %+v, want nil: points that are not a number are not a score, and 0 would be a lie", v.GlobalScore)
+	}
+	if !strings.Contains(out, "global score could not be decoded") {
+		t.Errorf("stderr = %q, want the dropped-score line", out)
+	}
+}
+
+// A non-object gate (a shape this CLI predates entirely) is the same case as
+// a mistyped field: no verdict, fail open, and the score beside it survives.
+func TestEvaluatePlatformGate_NonObjectGateFailsOpen(t *testing.T) {
+	var v *platformVerdict
+	var err error
+	_ = captureStderr(t, func() {
+		v, err = evaluatePlatformGate([]byte(`{"gate":"blocked","global_score":{"letter":"A","points":100}}`))
+	})
+
+	if err != nil || v == nil || v.Gate != nil {
+		t.Fatalf("want a fail-open verdict with no gate, got %+v err %v", v, err)
+	}
+	if v.GlobalScore == nil || v.GlobalScore.Points != 100 {
+		t.Fatalf("global_score = %+v, want the decoded A/100", v.GlobalScore)
+	}
 }

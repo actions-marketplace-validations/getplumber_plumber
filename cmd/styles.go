@@ -2,10 +2,10 @@ package cmd
 
 import "github.com/charmbracelet/lipgloss"
 
-// Palette inspirée du rendu terminal moderne (style trivy / semgrep /
-// osc-policy). Couleurs hex cohérentes, lisibles sur fond sombre comme
-// sur fond clair. Les styles sémantiques (title, muted, …) composent
-// ces couleurs pour rester stables si la palette évolue.
+// Palette inspired by modern terminal scanners (trivy, semgrep, osc-policy):
+// a coherent set of hex colors readable on dark and light backgrounds. The
+// semantic styles (title, muted, and so on) compose these colors so they stay
+// stable when the palette evolves.
 
 // Palette
 var (
@@ -14,7 +14,7 @@ var (
 	colMedium   = lipgloss.Color("#F2C744")
 	colLow      = lipgloss.Color("#4FACF7")
 	colPass     = lipgloss.Color("#5BC976")
-	colAccent   = lipgloss.Color("#5CCDEF")
+	colAccent   = lipgloss.Color("#09C3C3") // the brand teal
 	colMuted    = lipgloss.Color("#6C7280")
 	colBody     = lipgloss.Color("#D5D8DC")
 
@@ -76,12 +76,13 @@ func severityIcon(sev string) string {
 }
 
 // scoreLetterLipglossColor maps a Plumber letter grade (A–E) to the
-// palette color used across score banners.
+// palette color used across score banners; "?" (the withheld score's
+// glyph) is the palette's yellow, the colour of a warning.
 func scoreLetterLipglossColor(letter string) lipgloss.Color {
 	switch letter {
 	case "A", "B":
 		return colPass
-	case "C":
+	case "C", "?":
 		return colMedium
 	case "D":
 		return colHigh
@@ -89,10 +90,18 @@ func scoreLetterLipglossColor(letter string) lipgloss.Color {
 	return colCritical
 }
 
-// Block-letter ASCII art for Plumber letter grades (A–E). Each entry
-// is 6 lines tall / 8 columns wide, matching the project's existing
-// banner lettering style.
-var scoreLetterAscii = map[string][]string{
+// Block-letter ASCII art for Plumber letter grades (A–E) and for "?",
+// the glyph of a withheld score. Each entry is 6 lines tall / 8 columns
+// wide, matching the project's existing banner lettering style.
+var scoreLetterASCII = map[string][]string{
+	"?": {
+		"██████╗ ",
+		"╚════██╗",
+		"  ███╔═╝",
+		"  ╚══╝  ",
+		"  ██╗   ",
+		"  ╚═╝   ",
+	},
 	"A": {
 		" █████╗ ",
 		"██╔══██╗",
@@ -135,13 +144,13 @@ var scoreLetterAscii = map[string][]string{
 	},
 }
 
-// scoreLetterAsciiArt returns the block-letter art for the given
+// scoreLetterASCIIArt returns the block-letter art for the given
 // grade, ready-rendered with its tier color. Unknown letters fall
 // back to the E badge.
-func scoreLetterAsciiArt(letter string) string {
-	lines, ok := scoreLetterAscii[letter]
+func scoreLetterASCIIArt(letter string) string {
+	lines, ok := scoreLetterASCII[letter]
 	if !ok {
-		lines = scoreLetterAscii["E"]
+		lines = scoreLetterASCII["E"]
 	}
 	style := lipgloss.NewStyle().Foreground(scoreLetterLipglossColor(letter)).Bold(true)
 	joined := ""

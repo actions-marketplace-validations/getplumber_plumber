@@ -1,11 +1,16 @@
 package configuration
 
 import (
+	"bytes"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"gopkg.in/yaml.v2"
+
+	"github.com/getplumber/plumber/capability/capdecl"
 	"github.com/getplumber/plumber/internal/ir"
 )
 
@@ -26,6 +31,35 @@ func TestLoadPlumberConfig_MissingFileWrapsErrConfigNotFound(t *testing.T) {
 	_, _, _, perr := LoadPlumberConfigFromBytes([]byte(":\tnot: valid: ["), "test")
 	if perr == nil || errors.Is(perr, ErrConfigNotFound) {
 		t.Fatalf("a parse error must not match ErrConfigNotFound, got: %v", perr)
+	}
+}
+
+// FileBytes must hold the bytes on disk exactly, never the overlay merge, so
+// that hashing it against the committed file (sha256sum .plumber.yaml) stays
+// valid for an `extends: plumber:default` config too. Raw keeps the resolved
+// (merged) YAML the run actually evaluated: the two must differ here, or
+// this test would not be exercising the overlay path at all.
+func TestLoadPlumberConfig_OverlayFileBytesIsTheFileRawIsTheMerge(t *testing.T) {
+	content := []byte(`extends: plumber:default
+github:
+  controls:
+    githubActionMustComeFromAuthorizedSources:
+      trustedGithubActions:
+        - myorg
+`)
+	path := filepath.Join(t.TempDir(), ".plumber.yaml")
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatalf("write temp config: %v", err)
+	}
+	cfg, _, _, err := LoadPlumberConfig(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if !bytes.Equal(cfg.FileBytes, content) {
+		t.Fatalf("FileBytes = %q, want the file's own bytes %q", cfg.FileBytes, content)
+	}
+	if cfg.Raw == string(content) {
+		t.Fatal("Raw equals the file's own bytes; this test needs the overlay merge to actually change it")
 	}
 }
 
@@ -188,6 +222,36 @@ controls:
 			expectWarnings: 0,
 		},
 		{
+			name: "jobsMustRunOnAuthorizedRunners appliesTo typo",
+			yamlContent: `
+version: "2.0"
+github:
+  controls:
+    jobsMustRunOnAuthorizedRunners:
+      enabled: true
+      appliesTo:
+        alljobs: true
+`,
+			expectWarnings: 1,
+			wantContains:   `Unknown key "alljobs" in appliesTo of control "jobsMustRunOnAuthorizedRunners" (github.controls). Did you mean "allJobs"?`,
+		},
+		{
+			name: "jobsMustRunOnAuthorizedRunners authorized entry typo",
+			yamlContent: `
+version: "2.0"
+gitlab:
+  controls:
+    jobsMustRunOnAuthorizedRunners:
+      enabled: true
+      authorizedRunners:
+        - labels: [corp, linux]
+        - labels: [corp]
+          grop: corp-runners
+`,
+			expectWarnings: 1,
+			wantContains:   `Unknown key "grop" in authorizedRunners[1] of control "jobsMustRunOnAuthorizedRunners" (gitlab.controls). Did you mean "group"?`,
+		},
+		{
 			name: "unknown control key - typo missing 's'",
 			yamlContent: `
 version: "1"
@@ -237,6 +301,36 @@ gitlab:
 			wantContains:   "was removed and is now ignored",
 		},
 		{
+			// releaseWorkflowsMustNotRestoreUntrustedCache became
+			// untrustedTriggersMustNotWriteCache (issue #533): the old key
+			// is ignored with a pointer to the new one and to the migrate
+			// command, not the unknown-key suggestion path.
+			name: "renamed control key - rename warning",
+			yamlContent: `
+version: "2.0"
+github:
+  controls:
+    releaseWorkflowsMustNotRestoreUntrustedCache:
+      enabled: true
+      allowedJobs: ['*/lint']
+`,
+			expectWarnings: 1,
+			wantContains:   `was renamed to "untrustedTriggersMustNotWriteCache" and is ignored; run "plumber config migrate"`,
+		},
+		{
+			name: "cache write exemptions - no warnings",
+			yamlContent: `
+version: "2.0"
+github:
+  controls:
+    untrustedTriggersMustNotWriteCache:
+      enabled: true
+      exemptWorkflows: [triage.yml]
+      exemptJobs: ['triage/*']
+`,
+			expectWarnings: 0,
+		},
+		{
 			name: "unknown sub-key - tags typo",
 			yamlContent: `
 version: "1"
@@ -248,6 +342,20 @@ controls:
 `,
 			expectWarnings: 1,
 			wantContains:   "tags",
+		},
+		{
+			name: "exemptImages sub-key - no warnings",
+			yamlContent: `
+version: "2.0"
+github:
+  controls:
+    containerImageMustNotUseForbiddenTags:
+      enabled: true
+      tags: [latest]
+      exemptImages:
+        - ghcr.io/my-org/report-tool
+`,
+			expectWarnings: 0,
 		},
 		{
 			name: "unknown sub-key - allowForcePush typo",
@@ -366,16 +474,21 @@ func TestValidControlNames(t *testing.T) {
 		"checkoutMustNotPersistCredentials",
 		"cicdVariablesMustBeMasked",
 		"cicdVariablesMustBeProtected",
+		"componentMustComeFromAuthorizedSources",
 		"containerImageMustComeFromAuthorizedSources",
 		"containerImageMustNotUseForbiddenTags",
 		"externalRefsMustNotCollide",
+		"functionMustComeFromAuthorizedSources",
 		"githubActionMustComeFromAuthorizedSources",
 		"includesMustBeUpToDate",
 		"includesMustNotUseForbiddenVersions",
+		"jobsMustRunOnAuthorizedRunners",
 		"mergeRequestApprovalRulesMustCoverAllProtectedBranches",
 		"mergeRequestApprovalRulesMustRequireMinimumApprovals",
 		"mergeRequestApprovalSettingsMustBeCompliant",
 		"mergeRequestSettingsMustBeCompliant",
+		"mise-en-place",
+		"numberOfProjectMembersMustRespectQuota",
 		"pipelineMustIncludeComponent",
 		"pipelineMustIncludeTemplate",
 		"pipelineMustNotEnableDebugTrace",
@@ -386,15 +499,18 @@ func TestValidControlNames(t *testing.T) {
 		"pipelineMustNotUseUnsafeVariableExpansion",
 		"projectMustHaveSecurityPolicySource",
 		"pullRequestTargetMustNotCheckoutHead",
-		"releaseWorkflowsMustNotRestoreUntrustedCache",
 		"reusableWorkflowsMustNotInheritSecrets",
 		"securityJobsMustNotBeWeakened",
+		"tagMustBeProtected",
+		"untrustedTriggersMustNotWriteCache",
+		"workflowLockfileMustListReferences",
 		"workflowMustIncludeRequiredActions",
 		"workflowMustNotExportEntireSecretsContext",
 		"workflowMustNotGrantPermissionsWriteAll",
 		"workflowMustNotInjectUserInputInScripts",
 		"workflowMustNotUseDangerousTriggers",
 		"workflowMustNotWriteUntrustedContentToGitHubEnv",
+		"workflowsMustBeValid",
 		"workflowsMustDeclarePermissions",
 	}
 
@@ -406,6 +522,39 @@ func TestValidControlNames(t *testing.T) {
 		if names[i] != expected[i] {
 			t.Fatalf("ValidControlNames()[%d] = %q, want %q", i, names[i], expected[i])
 		}
+	}
+}
+
+// tagMustBeProtected has no default pattern: unset and empty both give a
+// non-nil empty list, which the rule reads as "rules on all tags". A nil
+// would reach Rego as null. requireCreationRestricted defaults to on.
+func TestTagProtectionControlConfigDefaults(t *testing.T) {
+	var nilCfg *TagProtectionControlConfig
+	if got := nilCfg.EffectiveNamePatterns(); got == nil || len(got) != 0 {
+		t.Errorf("nil config EffectiveNamePatterns() = %#v, want []string{}", got)
+	}
+	if !nilCfg.IsCreationRestrictionRequired() {
+		t.Error("nil config must require creation to be restricted")
+	}
+
+	unset := &TagProtectionControlConfig{}
+	if got := unset.EffectiveNamePatterns(); got == nil || len(got) != 0 {
+		t.Errorf("unset namePatterns EffectiveNamePatterns() = %#v, want []string{}", got)
+	}
+
+	empty := &TagProtectionControlConfig{NamePatterns: []string{}}
+	if got := empty.EffectiveNamePatterns(); len(got) != 0 {
+		t.Errorf("explicit empty namePatterns EffectiveNamePatterns() = %v, want []", got)
+	}
+
+	custom := &TagProtectionControlConfig{NamePatterns: []string{"release-*"}}
+	if got := custom.EffectiveNamePatterns(); len(got) != 1 || got[0] != "release-*" {
+		t.Errorf("custom namePatterns EffectiveNamePatterns() = %v, want [release-*]", got)
+	}
+
+	off := false
+	if (&TagProtectionControlConfig{RequireCreationRestricted: &off}).IsCreationRestrictionRequired() {
+		t.Error("requireCreationRestricted: false must turn the creation requirement off")
 	}
 }
 
@@ -479,6 +628,29 @@ func TestMRSettingsEnumValidation(t *testing.T) {
 	}
 }
 
+// The two merge gates of 2026-12-02 are plain booleans: no enum, no tier, and
+// they must round-trip through the YAML loader like the eight others.
+func TestMRSettingsMergeGatesLoad(t *testing.T) {
+	cfg, _, _, err := LoadPlumberConfigFromBytes([]byte(`version: "2.0"
+gitlab:
+  controls:
+    mergeRequestSettingsMustBeCompliant:
+      enabled: true
+      pipelinesMustSucceed: true
+      allThreadsMustBeResolved: false
+`), "test")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	c := cfg.GitLab.Controls.MergeRequestSettingsMustBeCompliant
+	if c == nil || c.PipelinesMustSucceed == nil || !*c.PipelinesMustSucceed {
+		t.Fatalf("pipelinesMustSucceed not loaded: %+v", c)
+	}
+	if c.AllThreadsMustBeResolved == nil || *c.AllThreadsMustBeResolved {
+		t.Fatalf("allThreadsMustBeResolved not loaded: %+v", c)
+	}
+}
+
 // The configuration package validates behaviorWhenCommitIsAdded against its
 // own list while the projection emits the ir.MRApprovalBehavior* constants;
 // this pins the two so they cannot drift (a value the projection emits but
@@ -530,5 +702,170 @@ func TestIncludePlumberDefaultsIsAKnownSubKey(t *testing.T) {
 		if strings.Contains(w, "includePlumberDefaults") {
 			t.Fatalf("includePlumberDefaults flagged as unknown: %q", w)
 		}
+	}
+}
+
+// exemptImages loads on both providers as written: a plain user list,
+// with no curated base to union it with.
+func TestLoadPlumberConfigFromBytes_CacheWriteExemptions(t *testing.T) {
+	data := []byte(`version: "2.0"
+github:
+  controls:
+    untrustedTriggersMustNotWriteCache:
+      enabled: true
+      exemptWorkflows: [triage.yml, 'deploy-*.yml']
+      exemptJobs: [ci/warm]
+`)
+	cfg, _, warnings, err := LoadPlumberConfigFromBytes(data, "cache-write")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	c := cfg.ControlsFor("github").UntrustedTriggersMustNotWriteCache
+	if c == nil || !c.IsEnabled() {
+		t.Fatalf("control = %+v, want enabled", c)
+	}
+	if got := strings.Join(c.ExemptWorkflows, ","); got != "triage.yml,deploy-*.yml" {
+		t.Errorf("exemptWorkflows = %v", got)
+	}
+	if got := strings.Join(c.ExemptJobs, ","); got != "ci/warm" {
+		t.Errorf("exemptJobs = %v", got)
+	}
+}
+
+func TestLoadPlumberConfigFromBytes_ExemptImages(t *testing.T) {
+	data := []byte(`version: "2.0"
+gitlab:
+  controls:
+    containerImageMustNotUseForbiddenTags:
+      enabled: true
+      exemptImages: [registry.example.com/team/tool]
+github:
+  controls:
+    containerImageMustNotUseForbiddenTags:
+      enabled: true
+      exemptImages: [ghcr.io/my-org/report-tool, debian]
+`)
+	cfg, _, warnings, err := LoadPlumberConfigFromBytes(data, "exempt-images")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if got := cfg.ControlsFor("gitlab").ContainerImageMustNotUseForbiddenTags.ExemptImages; strings.Join(got, ",") != "registry.example.com/team/tool" {
+		t.Errorf("gitlab exemptImages = %v", got)
+	}
+	if got := cfg.ControlsFor("github").ContainerImageMustNotUseForbiddenTags.ExemptImages; strings.Join(got, ",") != "ghcr.io/my-org/report-tool,debian" {
+		t.Errorf("github exemptImages = %v", got)
+	}
+}
+
+// Spec 4.2/4.6: .plumber.yaml carries the same capabilities schema as the org setting; a
+// well-formed capabilities key loads into PlumberConfig.Capabilities.
+func TestLoadPlumberConfigFromBytes_Capabilities(t *testing.T) {
+	data := []byte(`version: "2.0"
+capabilities:
+  - name: secret_detection
+    recognizers:
+      - tool: gitleaks
+        images: ["*gitleaks*"]
+        commands: ["*gitleaks*"]
+`)
+	cfg, _, warnings, err := LoadPlumberConfigFromBytes(data, "capabilities")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	decls := decodedCapabilities(t, cfg)
+	if len(decls) != 1 || decls[0].Name != "secret_detection" ||
+		len(decls[0].Recognizers) != 1 || decls[0].Recognizers[0].Tool != "gitleaks" {
+		t.Fatalf("Capabilities = %+v", decls)
+	}
+}
+
+// decodedCapabilities re-encodes the raw capabilities value the load kept and decodes it
+// strictly, the way provider.CapabilitiesOf does.
+func decodedCapabilities(t *testing.T, cfg *PlumberConfig) []capdecl.Declaration {
+	t.Helper()
+	data, err := yaml.Marshal(map[string]interface{}{"capabilities": cfg.Capabilities})
+	if err != nil {
+		t.Fatalf("re-encode: %v", err)
+	}
+	decls, err := capdecl.DecodeYAML(data)
+	if err != nil {
+		t.Fatalf("strict decode: %v", err)
+	}
+	return decls
+}
+
+// Spec 4.2 and 7: the load keeps the capabilities key raw, so a malformed key (a typo, a
+// wrong type, a map instead of a list) never fails the configuration load, in either mode;
+// the strict decode and its one warning happen when the effective list is built.
+func TestLoadPlumberConfigFromBytes_MalformedCapabilitiesNeverFailTheLoad(t *testing.T) {
+	for name, text := range map[string]string{
+		"typo key":          "capabilities:\n  - name: secret_detection\n    recognizers:\n      - image: [\"*gitleaks*\"]\n",
+		"wrong-typed field": "capabilities:\n  - name: secret_detection\n    recognizers:\n      - images: \"*foo*\"\n",
+		"a map, not a list": "capabilities:\n  name: secret_detection\n",
+		"a scalar":          "capabilities: yes\n",
+	} {
+		cfg, _, _, err := LoadPlumberConfigFromBytes([]byte("version: \"2.0\"\n"+text), name)
+		if err != nil || cfg == nil || cfg.Capabilities == nil {
+			t.Errorf("%s: load = %v, %v; want the key kept raw and no error", name, cfg, err)
+		}
+	}
+}
+
+// A file without the capabilities key leaves PlumberConfig.Capabilities nil (the CLI fills
+// in the built-in list itself, spec 4.2; the field is not defaulted here).
+func TestLoadPlumberConfigFromBytes_NoCapabilitiesKeyLeavesNil(t *testing.T) {
+	cfg, _, _, err := LoadPlumberConfigFromBytes([]byte(`version: "2.0"`), "no-capabilities")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Capabilities != nil {
+		t.Fatalf("Capabilities = %+v, want nil", cfg.Capabilities)
+	}
+}
+
+// ValidateKnownKeys no longer walks the capabilities key: the strict decode when the
+// effective list is built names an unknown key in its one warning (provider.CapabilitiesOf),
+// so a load-time walk would warn twice for one typo.
+func TestValidateKnownKeys_CapabilitiesLeftToTheStrictDecode(t *testing.T) {
+	cfg := []byte(`capabilities:
+  - name: secret_detection
+    recognisers:
+      - tool: gitleaks
+        image: ["*gitleaks*"]
+`)
+	for _, w := range ValidateKnownKeys(cfg) {
+		if strings.Contains(w, "capabilities") {
+			t.Fatalf("unexpected load-time capabilities warning %q", w)
+		}
+	}
+}
+
+// The extends overlay (deepMergeYAML) replaces lists wholesale, so the capabilities key
+// needs no special merge code: the overlay's own list, not a union with the base, is what
+// the user gets (spec 4.2, configuration/merge.go).
+func TestLoadPlumberConfigFromBytes_CapabilitiesOverlayReplacesWholesale(t *testing.T) {
+	data := []byte(`version: "2.0"
+extends: plumber:default
+capabilities:
+  - name: sast
+    recognizers:
+      - tool: semgrep
+        commands: ["*semgrep*"]
+`)
+	cfg, _, _, err := LoadPlumberConfigFromBytes(data, "capabilities-overlay")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if decls := decodedCapabilities(t, cfg); len(decls) != 1 || decls[0].Name != "sast" {
+		t.Fatalf("Capabilities = %+v, want exactly the overlay's own [sast]", decls)
 	}
 }

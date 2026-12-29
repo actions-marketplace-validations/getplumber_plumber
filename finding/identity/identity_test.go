@@ -1,7 +1,11 @@
 package identity_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/getplumber/plumber/finding/identity"
@@ -319,80 +323,107 @@ func TestFingerprint_MatchesTheShippedValues(t *testing.T) {
 // RecipeVersion is bumped on purpose, regenerate this map.
 func TestDeclarations_EveryCodeFingerprintIsPinned(t *testing.T) {
 	golden := map[string]string{
-		"ISSUE-101": "042bff0ebb1d89ee",
-		"ISSUE-201": "ded1b4bbe17f4b90",
-		"ISSUE-202": "df6d1d45432e1cb5",
-		"ISSUE-102": "32b497995ae3be65",
-		"ISSUE-103": "ae7c300b437b0bb0",
-		"ISSUE-203": "0ebe5475110580fc",
-		"ISSUE-204": "7c14264872de8ef4",
-		"ISSUE-205": "f2974b453aec4776",
-		"ISSUE-207": "a057345f5450abb9",
-		"ISSUE-208": "2b98f71f015b242e",
-		"ISSUE-209": "8db95f316a53dbd4",
-		"ISSUE-210": "08e465d22142ff2c",
-		"ISSUE-211": "ceb796eb817f8add",
-		"ISSUE-212": "920b5adbc8ebefe0",
-		"ISSUE-213": "b35b60424da3106c",
-		"ISSUE-214": "459777fe828201c3",
-		"ISSUE-215": "fcb8941c2d1f950e",
-		"ISSUE-302": "c131f6dbb114f9af",
-		"ISSUE-303": "ecf73e88d37310ae",
-		"ISSUE-305": "4b3d732f9681dc92",
-		"ISSUE-306": "aabc6270ca4e4304",
-		"ISSUE-307": "05ed16253de98346",
-		"ISSUE-308": "de132d1493cadafe",
-		"ISSUE-309": "2e2c85d21a6492a6",
-		"ISSUE-310": "5ba5827fd01d3e4c",
-		"ISSUE-401": "468870372f32863b",
-		"ISSUE-402": "574564223df032be",
-		"ISSUE-403": "9c0211f37dbdd777",
-		"ISSUE-404": "6d22a43975ac3476",
-		"ISSUE-405": "de90ff665182fa46",
-		"ISSUE-406": "89e96f29fbdc966c",
-		"ISSUE-408": "303554d7d0a1f66a",
-		"ISSUE-409": "4e8a0cb83c191ba0",
-		"ISSUE-410": "7ec575989260503a",
-		"ISSUE-411": "00a582d1c7ce3b61",
-		"ISSUE-412": "a7e4aba60a34a04a",
-		"ISSUE-413": "1388ae7203cc3eb8",
-		"ISSUE-417": "9be7e2421e979408",
-		"ISSUE-418": "b7d95784db1eafc2",
-		"ISSUE-419": "6147e752a7f298fb",
-		"ISSUE-420": "ac3048041dde8446",
-		"ISSUE-421": "7573d13ae392133e",
-		"ISSUE-501": "e36cebae06c15f85",
-		"ISSUE-502": "b51fcaa43b9409cf",
-		"ISSUE-503": "86ae932a6e3d76ca",
-		"ISSUE-504": "b698c0c9440ef0f5",
-		"ISSUE-505": "4e929715c61fcba6",
-		"ISSUE-506": "aa6378b9df051002",
-		"ISSUE-601": "3a68700e66069498",
-		"ISSUE-422": "ade0bea017f69d56",
-		"ISSUE-701": "87a2f87a752971bd",
-		"ISSUE-702": "875ec32b1513e8a8",
-		"ISSUE-703": "cf522b35974397b7",
-		"ISSUE-704": "5d5da28eff4463bc",
-		"ISSUE-705": "f9a219129fa88eef",
-		"ISSUE-706": "96136288dee3d9d0",
-		"ISSUE-707": "9fa2d7e4325d1945",
-		"ISSUE-708": "02b9293b41fd49ea",
-		"ISSUE-709": "5b1c47498bc5b3c9",
-		"ISSUE-711": "2a680e66277a78e7",
-		"ISSUE-712": "626d1c97a59651bb",
-		"ISSUE-713": "b8e68adcadca6cb2",
-		"ISSUE-714": "4962cbb919d4ba0a",
-		"ISSUE-715": "2eb0f41ca9a31bd8",
-		"ISSUE-716": "c0112771c48f6ab5",
-		"ISSUE-801": "1cf1a105d1a87734",
-		"ISSUE-802": "d3d7331043f5614c",
-		"ISSUE-803": "46e3e735b1ceec41",
-		"ISSUE-804": "eceec2db4ce22c05",
-		"ISSUE-901": "ca625b1497c56403",
-		"ISSUE-902": "43f4f0601229026f",
-		"ISSUE-903": "7fd2361c5d78fbb6",
-		"ISSUE-904": "83315ec9a14da003",
-		"ISSUE-905": "56786a18e9ce7f7c",
+		"ISSUE-101":  "042bff0ebb1d89ee",
+		"ISSUE-201":  "ded1b4bbe17f4b90",
+		"ISSUE-202":  "df6d1d45432e1cb5",
+		"ISSUE-102":  "32b497995ae3be65",
+		"ISSUE-103":  "ae7c300b437b0bb0",
+		"ISSUE-203":  "0ebe5475110580fc",
+		"ISSUE-204":  "7c14264872de8ef4",
+		"ISSUE-205":  "f2974b453aec4776",
+		"ISSUE-207":  "a057345f5450abb9",
+		"ISSUE-208":  "2b98f71f015b242e",
+		"ISSUE-209":  "8db95f316a53dbd4",
+		"ISSUE-210":  "08e465d22142ff2c",
+		"ISSUE-211":  "ceb796eb817f8add",
+		"ISSUE-212":  "920b5adbc8ebefe0",
+		"ISSUE-213":  "b35b60424da3106c",
+		"ISSUE-214":  "459777fe828201c3",
+		"ISSUE-215":  "fcb8941c2d1f950e",
+		"ISSUE-302":  "c131f6dbb114f9af",
+		"ISSUE-303":  "ecf73e88d37310ae",
+		"ISSUE-305":  "4b3d732f9681dc92",
+		"ISSUE-306":  "aabc6270ca4e4304",
+		"ISSUE-307":  "05ed16253de98346",
+		"ISSUE-308":  "de132d1493cadafe",
+		"ISSUE-309":  "2e2c85d21a6492a6",
+		"ISSUE-310":  "5ba5827fd01d3e4c",
+		"ISSUE-401":  "468870372f32863b",
+		"ISSUE-402":  "574564223df032be",
+		"ISSUE-403":  "9c0211f37dbdd777",
+		"ISSUE-404":  "6d22a43975ac3476",
+		"ISSUE-405":  "14e1d331e2698a24",
+		"ISSUE-406":  "501661c23ef116a0",
+		"ISSUE-408":  "5d6adc6fe8df41e0",
+		"ISSUE-409":  "f7bd5ed732e20b1b",
+		"ISSUE-410":  "7ec575989260503a",
+		"ISSUE-411":  "00a582d1c7ce3b61",
+		"ISSUE-412":  "a7e4aba60a34a04a",
+		"ISSUE-413":  "1388ae7203cc3eb8",
+		"ISSUE-414":  "c1cbb69708f90ad4",
+		"ISSUE-415":  "014ae9977401ed15",
+		"ISSUE-417":  "84dd72a018932a2e",
+		"ISSUE-418":  "b7d95784db1eafc2",
+		"ISSUE-419":  "6147e752a7f298fb",
+		"ISSUE-420":  "ac3048041dde8446",
+		"ISSUE-421":  "7573d13ae392133e",
+		"ISSUE-501":  "e36cebae06c15f85",
+		"ISSUE-502":  "b51fcaa43b9409cf",
+		"ISSUE-503":  "86ae932a6e3d76ca",
+		"ISSUE-504":  "b698c0c9440ef0f5",
+		"ISSUE-505":  "4e929715c61fcba6",
+		"ISSUE-506":  "aa6378b9df051002",
+		"ISSUE-507":  "7874a7f9aa3f2b6f",
+		"ISSUE-510":  "624e0e1cc44935c6",
+		"ISSUE-511":  "6760ec2417855407",
+		"ISSUE-512":  "0b73581baf3f567a",
+		"ISSUE-601":  "3a68700e66069498",
+		"ISSUE-422":  "ade0bea017f69d56",
+		"ISSUE-423":  "b30503f030b41d3a",
+		"ISSUE-701":  "87a2f87a752971bd",
+		"ISSUE-702":  "875ec32b1513e8a8",
+		"ISSUE-703":  "cf522b35974397b7",
+		"ISSUE-704":  "5d5da28eff4463bc",
+		"ISSUE-705":  "443550083abbf9a4",
+		"ISSUE-706":  "96136288dee3d9d0",
+		"ISSUE-707":  "9fa2d7e4325d1945",
+		"ISSUE-708":  "02b9293b41fd49ea",
+		"ISSUE-709":  "5b1c47498bc5b3c9",
+		"ISSUE-711":  "2a680e66277a78e7",
+		"ISSUE-712":  "626d1c97a59651bb",
+		"ISSUE-713":  "b8e68adcadca6cb2",
+		"ISSUE-714":  "4962cbb919d4ba0a",
+		"ISSUE-715":  "2eb0f41ca9a31bd8",
+		"ISSUE-716":  "c0112771c48f6ab5",
+		"ISSUE-718":  "91dcc42caec179fa",
+		"ISSUE-801":  "1cf1a105d1a87734",
+		"ISSUE-802":  "d3d7331043f5614c",
+		"ISSUE-803":  "46e3e735b1ceec41",
+		"ISSUE-804":  "eceec2db4ce22c05",
+		"ISSUE-901":  "ca625b1497c56403",
+		"ISSUE-902":  "43f4f0601229026f",
+		"ISSUE-903":  "7fd2361c5d78fbb6",
+		"ISSUE-904":  "83315ec9a14da003",
+		"ISSUE-905":  "56786a18e9ce7f7c",
+		"ISSUE-1001": "0005f3a503447fde",
+		"ISSUE-1002": "d8d88405b8396031",
+		"ISSUE-1003": "11f8c6d53c656c05",
+		"ISSUE-1004": "04a0ecf5190d5ae4",
+		"ISSUE-1005": "d4f0f4fbb37eeeae",
+		"ISSUE-1006": "ba0f3fac29bb7a14",
+		"ISSUE-1007": "89e6349db72112d4",
+		"ISSUE-1008": "ae2a3865a978f551",
+		"ISSUE-1009": "b4e7e0f4885697f0",
+		"ISSUE-1010": "1e1078b769a288a4",
+		"ISSUE-1011": "3ac87b23f2c03bd1",
+		"ISSUE-1012": "0e7d84cac649f0c8",
+		"ISSUE-1013": "18509a9089eb9a5d",
+		"ISSUE-1014": "b847222a4ec4de78",
+		"ISSUE-1015": "e9064c28640ae099",
+		"ISSUE-1016": "281ba79ddfd9a110",
+		"ISSUE-1017": "80ecf2528a40d266",
+		"ISSUE-1018": "bcfae9d8b7bc7841",
+		"ISSUE-1019": "af0b2c894ae8e62c",
 	}
 	codes := identity.DeclaredCodes()
 	if len(golden) != len(codes) {
@@ -412,53 +443,8 @@ func TestDeclarations_EveryCodeFingerprintIsPinned(t *testing.T) {
 	}
 }
 
-// The subject-key priority list is part of the published recipe: the platform
-// reads it to know which key it is looking at.
-func TestSubjectKeys_ArePublishedInPriorityOrder(t *testing.T) {
-	keys := identity.SubjectKeys()
-	if len(keys) == 0 {
-		t.Fatalf("SubjectKeys is empty")
-	}
-	if keys[0] != "uses" {
-		t.Errorf("SubjectKeys()[0] = %q, want uses", keys[0])
-	}
-	if slices.Contains(keys, "message") {
-		t.Errorf("message is the fallback, not a subject key: %v", keys)
-	}
-	// The caller gets a copy: a consumer that sorts the slice must not silently
-	// re-key every finding the process computes afterwards.
-	keys[0] = "mutated"
-	if identity.SubjectKeys()[0] != "uses" {
-		t.Errorf("SubjectKeys returned the package's own slice; a caller can mutate the recipe")
-	}
-}
-
-// Every control that names what it is about must have its key in the list, or
-// its findings ride on reformulable prose.
-func TestSubjectKeys_CoverTheStructuredControls(t *testing.T) {
-	keys := identity.SubjectKeys()
-	for _, want := range []string{
-		"uses", "branchName", "includePath", "templatePath", "componentPath",
-		"requiredAction", "hardcodedJob",
-	} {
-		if !slices.Contains(keys, want) {
-			t.Errorf("subject key %q missing from the recipe: %v", want, keys)
-		}
-	}
-}
-
-// componentName is payload, not identity. ISSUE-402 and ISSUE-403 emit it as an
-// empty string for any include that is not a component, and it holds a bare
-// name where includePath holds the full source. Two components named "deploy"
-// in different groups would collide on the bare name.
-func TestSubjectKeys_ExcludesComponentName(t *testing.T) {
-	if slices.Contains(identity.SubjectKeys(), "componentName") {
-		t.Errorf("componentName is payload, not a subject key: %v", identity.SubjectKeys())
-	}
-}
-
 // componentName was never a declared field for ISSUE-403 (see
-// TestSubjectKeys_ExcludesComponentName: it is payload, not a subject key), so
+// componentName is payload, not a subject key), so
 // a finding carrying both keys identifies on includePath alone.
 func TestOf_IncludePathIsSelectedOverComponentName(t *testing.T) {
 	f := identity.Finding{
@@ -498,8 +484,11 @@ func TestOf_V4_UsesDeclaredFieldsInDeclaredOrder(t *testing.T) {
 	if !ok {
 		t.Fatal("coded finding must have an identity")
 	}
-	if fields.Version != 4 {
-		t.Errorf("Version = %d, want 4", fields.Version)
+	// The declaration mechanism arrived in v4 and still holds; the stamp on a
+	// field set is always the recipe that selected it, not the version that
+	// introduced the mechanism.
+	if fields.Version != identity.RecipeVersion {
+		t.Errorf("Version = %d, want %d", fields.Version, identity.RecipeVersion)
 	}
 	got := fields.Pairs()
 	want := []identity.Field{
@@ -582,12 +571,153 @@ func TestOf_V4_UndeclaredCodeBackstop(t *testing.T) {
 	}
 }
 
-// FromMap findings still round-trip: same map, same identity, version 4.
+// FromMap findings still round-trip: same map, same identity, stamped with the
+// active recipe version.
 func TestFromMap_V4_RoundTrip(t *testing.T) {
 	m := map[string]any{"code": "ISSUE-701", "file": "ci.yml", "job": "ci/build",
 		"message": "x", "uses": "actions/checkout@v4", "step": "Checkout"}
 	fields, ok := identity.Of(identity.FromMap(m))
-	if !ok || fields.Version != 4 {
-		t.Fatalf("fields = %+v ok=%v, want version 4", fields, ok)
+	if !ok || fields.Version != identity.RecipeVersion {
+		t.Fatalf("fields = %+v ok=%v, want version %d", fields, ok, identity.RecipeVersion)
+	}
+}
+
+// Row 85: the override fingerprint is part of the identity of ISSUE-406 and ISSUE-409, so
+// two findings that differ only by override content are two issues (and one dismissal
+// never covers both).
+func TestIdentity_Row85_OverrideFingerprintKeysTheOverrideCodes(t *testing.T) {
+	for _, code := range []string{"ISSUE-406", "ISSUE-409"} {
+		a := identity.Finding{Code: code, File: ".gitlab-ci.yml", Data: map[string]any{"templatePath": "t", "componentPath": "c", "overrideFingerprint": "aaaaaaaaaaaaaaaa"}}
+		b := identity.Finding{Code: code, File: ".gitlab-ci.yml", Data: map[string]any{"templatePath": "t", "componentPath": "c", "overrideFingerprint": "bbbbbbbbbbbbbbbb"}}
+		ha, _, _ := identity.PlatformHash(a)
+		hb, _, _ := identity.PlatformHash(b)
+		if ha == hb {
+			t.Fatalf("%s: a different override content must be a different identity", code)
+		}
+	}
+	if identity.RecipeVersion < 6 {
+		t.Fatalf("row 107 is a deliberate re-key: RecipeVersion must be at least 6, got %d", identity.RecipeVersion)
+	}
+}
+
+// TestRecipe8_DirectFindingsHashAsUnderRecipe7 pins spec 2026-10-16
+// section 6: via is optional, so every direct finding keeps its recipe 7
+// fingerprint byte for byte (the shipped values of
+// TestFingerprint_MatchesTheShippedValues are recipe 7 values and stay
+// green), and no via pair appears without a chain.
+func TestRecipe8_DirectFindingsHashAsUnderRecipe7(t *testing.T) {
+	if identity.RecipeVersion != 8 {
+		t.Fatalf("RecipeVersion = %d, want 8", identity.RecipeVersion)
+	}
+	direct := identity.Finding{Code: "ISSUE-701", File: ".github/workflows/ci.yml", Job: "ci/nested", Data: map[string]any{"uses": "thomasboni/nested-actions-b@main"}}
+	if got := identity.Fingerprint(direct); got != "3d9f11bfd8c3bf94" {
+		t.Fatalf("direct fingerprint = %q, want the recipe 7 value 3d9f11bfd8c3bf94", got)
+	}
+	fields, _ := identity.Of(direct)
+	if _, has := pairValue(fields.Pairs(), "via"); has {
+		t.Fatal("a direct finding carries no via pair")
+	}
+}
+
+// TestRecipe8_EveryDirectFindingIsTheRecipe7Identity pins the guarantee the
+// platform re-stamps recipe 7 to 8 on without an exclusion list (spec
+// 2026-10-16 section 9): for every declared code, a direct finding with every
+// declared key set (and an empty or absent via) has exactly the recipe 7
+// pairs, so its Fingerprint and its PlatformHash are the recipe 7 values,
+// recomputed here from the declaration alone, independently of Of.
+func TestRecipe8_EveryDirectFindingIsTheRecipe7Identity(t *testing.T) {
+	for _, code := range identity.DeclaredCodes() {
+		decl, _ := identity.Declared(code)
+		vias := []any{nil, "", []any{}, []string{}}
+		if _, ok := identity.OptionalDeclared(code); !ok {
+			// L4: a code with no optional declaration keeps its recipe 7
+			// identity even when the finding carries a non-empty via, so a
+			// later refactor that reads via for every code (or from a
+			// global list) cannot silently re-key a job-keyed finding.
+			vias = append(vias, []any{"acme/x@v1"})
+		}
+		for _, via := range vias {
+			f := identity.Finding{Code: code, File: ".github/workflows/ci.yml", Job: "ci/build", Message: "m", Data: map[string]any{}}
+			if via != nil {
+				f.Data["via"] = via
+			}
+			pairs := []identity.Field{{Key: "code", Value: code}}
+			lines := []string{code}
+			for _, key := range decl {
+				v := "v-" + key
+				switch key {
+				case "file":
+					v = f.File
+				case "job":
+					v = f.Job
+				case "message":
+					v = f.Message
+				default:
+					f.Data[key] = v
+				}
+				pairs = append(pairs, identity.Field{Key: key, Value: v})
+				lines = append(lines, key+"="+v)
+			}
+			sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+			if got, want := identity.Fingerprint(f), hex.EncodeToString(sum[:])[:16]; got != want {
+				t.Errorf("%s (via %#v): fingerprint = %q, want the recipe 7 value %q", code, via, got, want)
+			}
+			raw, err := json.Marshal(pairs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			psum := sha256.Sum256(raw)
+			if got, _, _ := identity.PlatformHash(f); got != hex.EncodeToString(psum[:]) {
+				t.Errorf("%s (via %#v): PlatformHash moved from its recipe 7 value", code, via)
+			}
+		}
+	}
+}
+
+// TestRecipe8_NestedFindingsKeyOnTheChain pins R5: the chain enters the
+// identity, so two paths to one action in one job are two stable findings.
+func TestRecipe8_NestedFindingsKeyOnTheChain(t *testing.T) {
+	nested := func(uses string, via ...any) identity.Finding {
+		return identity.Finding{Code: "ISSUE-701", File: ".github/workflows/ci.yml", Job: "ci/nested", Data: map[string]any{"uses": uses, "via": via}}
+	}
+	b, c, d, e := "thomasboni/nested-actions-b@main", "thomasboni/nested-actions-c@main", "thomasboni/nested-actions-d@main", "thomasboni/nested-actions-e@main"
+	cases := map[string]identity.Finding{
+		"4fe90b2a1fdc935d": nested(c, b),
+		"10abe70c4cd930e4": nested(d, b),
+		"a3d46c9354db3be5": nested(e, b, d),
+		"7a5b5a96dd7121a8": nested(e, b, c),
+	}
+	for want, f := range cases {
+		if got := identity.Fingerprint(f); got != want {
+			t.Errorf("%v: fingerprint = %q, want %q", f.Data, got, want)
+		}
+	}
+	fields, _ := identity.Of(cases["a3d46c9354db3be5"])
+	if v, _ := pairValue(fields.Pairs(), "via"); v != b+" > "+d {
+		t.Fatalf("via pair = %q", v)
+	}
+	if opt, ok := identity.OptionalDeclared("ISSUE-701"); !ok || !slices.Equal(opt, []string{"via"}) {
+		t.Fatalf("OptionalDeclared(ISSUE-701) = %v %v", opt, ok)
+	}
+	if _, ok := identity.OptionalDeclared("ISSUE-801"); ok {
+		t.Fatal("a job-keyed code declares no optional key")
+	}
+
+	// M1: ISSUE-306 (App token issued without revocation) is keyed on uses
+	// and its rule now carries the chain too, so a direct and a nested
+	// finding of the same uses in the same job must be two identities.
+	tokenDirect := identity.Finding{Code: "ISSUE-306", File: ".github/workflows/ci.yml", Job: "ci/nested", Data: map[string]any{"uses": b}}
+	tokenNested := identity.Finding{Code: "ISSUE-306", File: ".github/workflows/ci.yml", Job: "ci/nested", Data: map[string]any{"uses": b, "via": []any{c}}}
+	if got, want := identity.Fingerprint(tokenDirect), "4737abb9eeaae351"; got != want {
+		t.Errorf("ISSUE-306 direct: fingerprint = %q, want %q", got, want)
+	}
+	if got, want := identity.Fingerprint(tokenNested), "3031e0ddf2ead225"; got != want {
+		t.Errorf("ISSUE-306 nested: fingerprint = %q, want %q", got, want)
+	}
+	if identity.Fingerprint(tokenDirect) == identity.Fingerprint(tokenNested) {
+		t.Fatal("ISSUE-306 direct and nested of the same uses must be two identities")
+	}
+	if opt, ok := identity.OptionalDeclared("ISSUE-306"); !ok || !slices.Equal(opt, []string{"via"}) {
+		t.Fatalf("OptionalDeclared(ISSUE-306) = %v %v", opt, ok)
 	}
 }

@@ -1,7 +1,11 @@
 package control
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/getplumber/plumber/configuration"
+	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 	"github.com/getplumber/plumber/internal/ir"
 	"github.com/getplumber/plumber/internal/platform"
 )
@@ -29,9 +33,17 @@ const (
 	// against.
 	ReasonSnapshotLaneDegraded = "snapshot_lane_degraded"
 
-	// ReasonLaneNotServed: neither lane can feed this control in platform
-	// mode - the snapshot contract does not carry its data, and the runner's
-	// CI_JOB_TOKEN cannot fetch it either.
+	// ReasonLaneNotServed: the snapshot in hand does not carry this
+	// control's data, and the runner's CI_JOB_TOKEN cannot fetch it either.
+	//
+	// Distinct from ReasonSnapshotLaneDegraded, which says a collection was
+	// attempted and FAILED. This one says the data was never on offer:
+	// either the contract carries no such lane at all
+	// (controlsWithNoPlatformLane), or this deployment's snapshot predates
+	// the lane the contract has since grown (lanesWhoseAbsenceIsNotServed).
+	// Nothing is broken in either case, and telling an operator their
+	// collection failed would send them looking for a fault that is not
+	// there.
 	ReasonLaneNotServed = "lane_not_served"
 
 	// ReasonIncludeResolutionFailed: at least one include could not be
@@ -56,6 +68,20 @@ const (
 	// clean answer - "this ref is not ambiguous" - that nothing established.
 	ReasonUpstreamProbeFailed = "upstream_probe_failed"
 
+	// ReasonPlatformObservationMissing: the platform served this run's
+	// configuration, and served an include in it WITHOUT the facts about
+	// that include - which jobs it contributed, whether its ref resolves
+	// upstream as both a tag and a branch.
+	//
+	// Distinct from ReasonUpstreamProbeFailed, which names a check this run
+	// made and could not complete. Nothing was attempted here: those facts
+	// come from the include's SOURCE project, which the platform reads and a
+	// pipeline job holding only its own credentials cannot. The two reasons
+	// send an operator to different places - a token and a permission for
+	// one, what the platform has collected for the other - so collapsing
+	// them costs the message its only useful half.
+	ReasonPlatformObservationMissing = "platform_observation_missing"
+
 	// ReasonRawConfigUnavailable: the project's own UNMERGED CI file could
 	// not be read, though the merged pipeline was obtained anyway.
 	//
@@ -74,6 +100,46 @@ const (
 	// token without the scope for one endpoint is not a platform-mode
 	// condition.
 	ReasonCollectionFailed = "collection_failed"
+
+	// ReasonConfigRequired: the control is enabled but none of its
+	// substantive configuration fields is set, so it asserts nothing
+	// (getplumber/plumber#459, platform decision-queue row 19: honest
+	// not_evaluable, never a vacuous pass). Which controls can be in this
+	// state is authored truth (configuration.ControlMeta.RequiresConfig);
+	// which fields count is the catalog's own reflected schema.
+	ReasonConfigRequired = "config_required"
+
+	// ReasonLaneNotCollected is the reason a control could not be evaluated
+	// because the data collection it reads was never PERFORMED this run.
+	//
+	// It is the per-policy counterpart of the collection gates: collection
+	// is driven by the union of the resolved policies' configurations
+	// (platform decision row 62), and if a control still ends up enabled by
+	// a policy while its lane was not collected, the honest answer is that
+	// nothing was evaluated. The alternative is the vacuous pass this whole
+	// file exists to prevent: zero findings over data nobody fetched.
+	ReasonLaneNotCollected = "lane_not_collected"
+
+	// ReasonPolicyEvaluationFailed marks a control whose Rego policy failed
+	// to evaluate (an engine error such as eval_conflict_error, #489). The
+	// run is degraded with a reason naming the policy; every other control
+	// keeps its own status and findings.
+	ReasonPolicyEvaluationFailed = "policy_evaluation_failed"
+
+	// ReasonSnapshotLacksMergeGates marks ISSUE-506 when a policy expects
+	// pipelinesMustSucceed or allThreadsMustBeResolved, the platform snapshot
+	// predates a gate it expects (no value was read), and nothing else
+	// deviates: a pass cannot be claimed while an expected gate went
+	// unchecked (I5). Real deviations of the settings that were read are
+	// still reported. It clears when the snapshot refreshes.
+	ReasonSnapshotLacksMergeGates = "snapshot_lacks_merge_gates"
+
+	// ReasonCapabilityUndeclared marks jobsMustRunOnAuthorizedRunners when
+	// its appliesTo names a capability the run's effective capability list
+	// does not declare (a typo, or a platform list without the built-in
+	// secrets_access): no job can carry it, so the control would pass every
+	// job without checking one.
+	ReasonCapabilityUndeclared = "capability_undeclared"
 )
 
 // controlsRequiringIncludeAttribution lists the GitLab controls whose
@@ -100,6 +166,7 @@ const (
 // TestControlsRequiringIncludeAttributionMatchesPolicies derives this same
 // set from the policy sources and fails if the two drift.
 var controlsRequiringIncludeAttribution = []string{
+	"componentMustComeFromAuthorizedSources",
 	"externalRefsMustNotCollide",
 	"includesMustBeUpToDate",
 	"includesMustNotUseForbiddenVersions",
@@ -113,6 +180,13 @@ var controlsRequiringIncludeAttribution = []string{
 // and why. The FIRST reason recorded for a control wins: the earliest lane
 // to come up empty is the most specific explanation, and a later, broader
 // failure should not overwrite it.
+//
+// The one exception is a policy-failure mark (ReasonPolicyEvaluationFailed,
+// #489), which is recorded before any data lane is examined and is the
+// weakest claim: it says one of the control's modules did not run, not
+// that the data was missing. A data-lane reason recorded later replaces
+// it, so DropNotEvaluableFindings drops the control's findings exactly as
+// it would have without the policy failure.
 func (r *AnalysisResult) MarkNotEvaluable(controlName, reason string) {
 	if r == nil || controlName == "" {
 		return
@@ -120,17 +194,18 @@ func (r *AnalysisResult) MarkNotEvaluable(controlName, reason string) {
 	if r.NotEvaluable == nil {
 		r.NotEvaluable = map[string]string{}
 	}
-	if _, exists := r.NotEvaluable[controlName]; exists {
+	if existing, exists := r.NotEvaluable[controlName]; exists && existing != ReasonPolicyEvaluationFailed {
 		return
 	}
 	r.NotEvaluable[controlName] = reason
 }
 
 // MarkIncludeAttributionUnavailable flags every control that reasons about
-// include attribution as not evaluable. Used when the merged configuration
-// came from somewhere that does not carry per-include provenance — today,
-// the platform snapshot or its resolve endpoint, both of which return the
-// merged document only.
+// include attribution as not evaluable. Used when nothing supplied
+// per-include provenance for the merged configuration being evaluated: a
+// snapshot that carried no includes, or a resolve response that served
+// none. Attribution served for a DIFFERENT document does not count, and is
+// never substituted.
 func (r *AnalysisResult) MarkIncludeAttributionUnavailable(entries []ControlEntry) {
 	r.markIncludeControls(entries, ReasonIncludeAttributionUnavailable)
 }
@@ -183,6 +258,32 @@ func (r *AnalysisResult) MarkMergedConfigUnavailable(entries []ControlEntry, rea
 		}
 		r.MarkNotEvaluable(e.ControlName, reason)
 	}
+}
+
+// MarkNoParsedWorkflow flags every GitHub control that reads the workflows
+// as not evaluable when the repository's workflow files are ALL invalid
+// (review of PR 560). CiValid stays true there so ISSUE-423 can report the
+// files, but no workflow was parsed: an empty findings list from a control
+// that reads them must not read as Passed. workflowsMustBeValid itself is
+// left alone, its findings are the point. A no-op as soon as one job was
+// parsed, or when no file was invalid.
+func (r *AnalysisResult) MarkNoParsedWorkflow(entries []ControlEntry) {
+	if r == nil || r.GitHubPipeline == nil {
+		return
+	}
+	if len(r.GitHubPipeline.Jobs) > 0 || len(r.GitHubPipeline.InvalidWorkflows) == 0 {
+		return
+	}
+	for _, e := range entries {
+		if e.Skipped || e.ControlName == controlWorkflowsMustBeValid {
+			continue
+		}
+		if controlsIndependentOfMergedConfig[e.ControlName] {
+			continue
+		}
+		r.MarkNotEvaluable(e.ControlName, ReasonResolutionUnavailable)
+	}
+	r.DropNotEvaluableFindings()
 }
 
 // markPlatformLaneGaps records which controls platform mode's data lanes
@@ -245,16 +346,19 @@ func markPlatformLaneGapsFor(result *AnalysisResult, conf *configuration.Configu
 			}
 		}
 		result.MarkMergedConfigUnavailable(entries, reason)
-	} else if _, haveIncludes := conf.PlatformRun.SnapshotIncludes(); !haveIncludes || !conf.PlatformRun.ConfigAndIncludesAgree() {
+	} else if !conf.PlatformRun.ConfigAndIncludesAgree() {
 		// A merged configuration with no USABLE attribution alongside it.
 		// Two ways that happens, and both must degrade:
 		//
-		//   - the snapshot carried no includes at all, or
-		//   - it carried includes for a DIFFERENT configuration than the one
-		//     being evaluated. On a digest-divergent branch MergedYAML is the
-		//     branch's freshly resolved config while the includes still
-		//     describe the anchor's, and the resolve endpoint serves no
-		//     includes of its own (see RunContext.ConfigAndIncludesAgree).
+		//   - nothing served attribution for the document being evaluated:
+		//     a snapshot-sourced config whose snapshot carried no includes,
+		//     or a resolve-sourced one the endpoint served none for, or
+		//   - the only attribution available describes a DIFFERENT
+		//     configuration. On a digest-divergent branch MergedYAML is the
+		//     branch's freshly resolved config while the snapshot's
+		//     includes still describe the anchor's, and that list is never
+		//     lent to it (see RunContext.Includes, which pairs each source
+		//     with the attribution that belongs to it).
 		//
 		// Marking here is not merely withholding a verdict: without matching
 		// attribution the per-job origin is WRONG, not absent, so these
@@ -305,6 +409,22 @@ func MarkOwnCollectionGaps(result *AnalysisResult, entries []ControlEntry) {
 		}
 		result.MarkNotEvaluable(name, reason)
 	}
+	// First, because it is the most specific explanation available and
+	// MarkNotEvaluable keeps the first reason. An include the platform
+	// served without its observations degrades the same controls a failed
+	// probe does, and an operator told "upstream probe failed" would go
+	// looking at a token and a permission that were never involved.
+	if observationsMissing(result) {
+		result.markIncludeControls(entries, ReasonPlatformObservationMissing)
+	}
+	// Same reasoning, narrower scope: a version fact (component catalogue
+	// listing, or a versioned project include's tag listing) the platform
+	// never served affects includesMustBeUpToDate alone, and checked before
+	// versionLookupsFailed below so it wins - the platform not serving a
+	// fact is not the same event as this run asking for it and failing.
+	if versionObservationsMissing(result) {
+		markOne("includesMustBeUpToDate", ReasonPlatformObservationMissing)
+	}
 	if upstreamProbesFailed(result) {
 		markOne("externalRefsMustNotCollide", ReasonUpstreamProbeFailed)
 	}
@@ -318,12 +438,65 @@ func MarkOwnCollectionGaps(result *AnalysisResult, entries []ControlEntry) {
 	result.DropNotEvaluableFindings()
 }
 
+// MarkUnconfiguredControls flags every non-skipped RequiresConfig control whose enabled block sets
+// no substantive field (#459). Runs AFTER the lane-gap marks: a lane gap is the more specific
+// explanation and MarkNotEvaluable keeps the first reason.
+func MarkUnconfiguredControls(result *AnalysisResult, entries []ControlEntry, pc *configuration.PlumberConfig, provider string) {
+	if result == nil || pc == nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Skipped {
+			continue
+		}
+		if configuration.IsUnconfigured(pc, provider, e.ControlName) {
+			result.MarkNotEvaluable(e.ControlName, ReasonConfigRequired)
+		}
+	}
+	markUndeclaredRunnerScope(result, pc, provider)
+	result.DropNotEvaluableFindings()
+}
+
+// markUndeclaredRunnerScope marks jobsMustRunOnAuthorizedRunners not evaluable
+// (ReasonCapabilityUndeclared) when its appliesTo names a capability the
+// run's effective list does not declare: it never passes a job it did not
+// check. Nothing is marked before the pipeline's capabilities were recognized.
+func markUndeclaredRunnerScope(result *AnalysisResult, pc *configuration.PlumberConfig, provider string) {
+	c := pc.ControlsFor(provider).JobsMustRunOnAuthorizedRunners
+	if !c.IsEnabled() {
+		return
+	}
+	pipe := result.Pipeline
+	if pipe == nil {
+		pipe = result.GitHubPipeline
+	}
+	if pipe == nil || !pipe.CapabilitiesAnnotated {
+		return
+	}
+	for _, name := range c.ScopeCapabilities() {
+		if !slices.Contains(pipe.DeclaredCapabilities, name) {
+			result.MarkNotEvaluable(controlAuthorizedRunners, ReasonCapabilityUndeclared)
+			return
+		}
+	}
+}
+
 // upstreamProbesFailed reports whether this run failed to complete a
 // tag-vs-branch lookup against an include's source project.
 func upstreamProbesFailed(result *AnalysisResult) bool {
 	return result != nil &&
 		result.PipelineOriginData != nil &&
 		len(result.PipelineOriginData.RefProbesFailed) > 0
+}
+
+// observationsMissing reports whether the platform served an include in this
+// run's configuration without the facts about it. The collector records each
+// one; nothing failed, and nothing this run could have done would have
+// supplied them.
+func observationsMissing(result *AnalysisResult) bool {
+	return result != nil &&
+		result.PipelineOriginData != nil &&
+		len(result.PipelineOriginData.ObservationsMissing) > 0
 }
 
 // rawConfigUnavailable reports whether the project's own unmerged CI file
@@ -341,6 +514,18 @@ func versionLookupsFailed(result *AnalysisResult) bool {
 	return result != nil &&
 		result.PipelineOriginData != nil &&
 		len(result.PipelineOriginData.VersionLookupsFailed) > 0
+}
+
+// versionObservationsMissing reports whether the platform served this run's
+// configuration without a version fact for an include's source project -
+// the component catalogue listing, or the tag listing on a versioned
+// project include. Nothing failed: the platform served this run and simply
+// did not carry that fact, which a pipeline job holding only its own
+// project's credentials cannot go and fetch for itself.
+func versionObservationsMissing(result *AnalysisResult) bool {
+	return result != nil &&
+		result.PipelineOriginData != nil &&
+		len(result.PipelineOriginData.VersionObservationsMissing) > 0
 }
 
 // includesFailedToResolve reports whether this run dropped an include it
@@ -384,6 +569,26 @@ func (r *AnalysisResult) MarkFailedCollections(entries []ControlEntry) {
 	r.DropNotEvaluableFindings()
 }
 
+// markTagProtectionGap flags tagMustBeProtected when its collection ran but
+// could not read the rules or the tags authoritatively (a token without
+// scope, an instance without rulesets): the rule already abstains there, and
+// this mark is what makes the control report not evaluated rather than pass,
+// in a standalone run too (whose summary reads NotEvaluable, not StatusFor).
+// A collection that never ran is left to the lane markers.
+func markTagProtectionGap(r *AnalysisResult, entries []ControlEntry) {
+	tp := r.evaluatedPipeline().TagProtectionOrNil()
+	if tp == nil || tp.Known {
+		return
+	}
+	for _, e := range entries {
+		if e.ControlName == controlTagMustBeProtected && e.Skipped {
+			return
+		}
+	}
+	r.MarkNotEvaluable(controlTagMustBeProtected, ReasonCollectionFailed)
+	r.DropNotEvaluableFindings()
+}
+
 // NotEvaluableReason returns the machine-readable reason this control's own
 // data lane could not feed it, and whether it was marked at all.
 //
@@ -398,6 +603,42 @@ func (r *AnalysisResult) NotEvaluableReason(controlName string) (string, bool) {
 	}
 	reason, ok := r.NotEvaluable[controlName]
 	return reason, ok
+}
+
+// markMergeGatesGap flags ISSUE-506 not evaluable when the config expects a
+// merge gate (pipelinesMustSucceed, allThreadsMustBeResolved) the protection
+// data did not read AND the control reports no deviation. A platform snapshot
+// stored before the gates existed carries no value for them, and the
+// projection then reads false: the evaluator leaves such a gate out of the
+// comparison (omitUnreadMergeGates), so the settings that were read keep their
+// real deviations, which are true whatever the unread gate holds. When nothing
+// deviates, a pass cannot be claimed while an expected gate went unchecked
+// (I5, no fabricated verdict in either direction), so the control is not
+// evaluable, with the reason naming the gates, until the snapshot refreshes.
+// Each gate is judged on its own: a snapshot carrying one serves a policy that
+// expects only that one. It reads r.Findings, so it runs after the evaluation.
+// A live collection reads both gates, and a nil MRSettings is the status
+// lane's own case.
+func markMergeGatesGap(r *AnalysisResult, conf *configuration.Configuration) {
+	if r == nil || conf == nil || conf.PlumberConfig == nil || !mrSettingsControlEnabled(conf) {
+		return
+	}
+	pd := r.ProtectionData
+	if pd == nil || pd.MRSettings == nil {
+		return
+	}
+	c := conf.PlumberConfig.GetMergeRequestSettingsMustBeCompliantConfig()
+	unreadExpected := (c.PipelinesMustSucceed != nil && !pd.PipelinesMustSucceedKnown) ||
+		(c.AllThreadsMustBeResolved != nil && !pd.AllThreadsMustBeResolvedKnown)
+	if !unreadExpected {
+		return
+	}
+	for _, f := range r.Findings {
+		if f.Code == string(CodeMRSettingsNonCompliant) {
+			return
+		}
+	}
+	r.MarkNotEvaluable(controlMRSettings, ReasonSnapshotLacksMergeGates)
 }
 
 // DropNotEvaluableFindings removes every finding belonging to a control
@@ -423,7 +664,12 @@ func (r *AnalysisResult) DropNotEvaluableFindings() {
 	for _, f := range r.Findings {
 		info := LookupCode(ErrorCode(f.Code))
 		if info != nil {
-			if _, marked := r.NotEvaluable[info.ControlName]; marked {
+			// A control marked because one of its policy modules failed
+			// keeps the findings its OTHER modules produced: they were
+			// evaluated on complete data and are genuine, only the failed
+			// module's codes are missing (#489). Every other mark means the
+			// data itself was missing or wrong, and the findings go.
+			if reason, marked := r.NotEvaluable[info.ControlName]; marked && reason != ReasonPolicyEvaluationFailed {
 				continue
 			}
 		}
@@ -458,6 +704,13 @@ var controlsIndependentOfMergedConfig = map[string]bool{
 	"mergeRequestSettingsMustBeCompliant": true,
 	// Reads the project's linked security policy project over GraphQL.
 	"projectMustHaveSecurityPolicySource": true,
+	// Reads the provider's tag protection rules and tag names. It also
+	// reads the pipeline's tag triggers, but only for severity and to put
+	// an untagged pattern in use: without them a finding can only be
+	// understated or hidden, never invented.
+	"tagMustBeProtected": true,
+	// Reads the project's member listing, never the pipeline.
+	"numberOfProjectMembersMustRespectQuota": true,
 }
 
 // snapshotLaneControls maps each platform snapshot lane identifier to the
@@ -479,7 +732,10 @@ var snapshotLaneControls = map[string][]string{
 		"cicdVariablesMustBeProtected",
 		"cicdVariablesMustBeMasked",
 	},
-	platform.DegradedFieldProjectDetails: {"mergeRequestSettingsMustBeCompliant"},
+	platform.DegradedFieldProjectDetails:        {"mergeRequestSettingsMustBeCompliant"},
+	platform.DegradedFieldSecurityPolicyProject: {"projectMustHaveSecurityPolicySource"},
+	platform.DegradedFieldMembers:               {"numberOfProjectMembersMustRespectQuota"},
+	platform.DegradedFieldTagProtection:         {"tagMustBeProtected"},
 }
 
 // lanesWhoseAbsenceIsAFailure names the snapshot lanes the platform writes
@@ -502,26 +758,86 @@ var lanesWhoseAbsenceIsAFailure = map[string]bool{
 	platform.DegradedFieldMrApprovals:      true,
 }
 
+// lanesWhoseAbsenceIsNotServed names the lanes whose absence means THIS
+// snapshot does not carry them at all - not that the collection failed, and
+// not that the project has nothing to report.
+//
+// project_details and security_policy_project are the lanes the platform
+// started serving on 2026-08-27; members arrived 2026-09 with the project
+// member quota control; tag_protection arrived 2026-12-07, when the platform
+// started serving the protected tags and tag names for tagMustBeProtected.
+// A snapshot collected by an older platform (an on-prem or air-gapped
+// deployment that has not refreshed since) simply has no such key, and the
+// difference from lanesWhoseAbsenceIsAFailure is what the operator is told:
+// nothing failed here, this deployment's snapshot predates the lane.
+//
+// Marking it matters because the alternative is an abstention with no
+// reason at all. The verdict is honest either way - StatusFor reports
+// not_evaluable from a nil projection - but two surfaces read
+// result.NotEvaluable rather than StatusFor: the terminal report's
+// "Not evaluated" bucket (cmd/analyze_shared.go) and the push's
+// not_evaluable reason (cmd/platform_push.go). Without an entry the control
+// renders as an ordinary control with zero findings and the platform is
+// sent a status with no explanation.
+var lanesWhoseAbsenceIsNotServed = map[string]bool{
+	platform.DegradedFieldProjectDetails:        true,
+	platform.DegradedFieldSecurityPolicyProject: true,
+	platform.DegradedFieldMembers:               true,
+	platform.DegradedFieldTagProtection:         true,
+}
+
+// laneUnusableReason names why a snapshot lane cannot feed its controls this
+// run, or "" when it can.
+//
+// The three answers are different facts about the platform, and the CLI
+// reports which one it is rather than collapsing them:
+//
+//   - DEGRADED: the platform tried and the collection failed.
+//   - ABSENT from a lane the platform writes on every success: the
+//     collection did not complete either, so it is the same answer
+//     (lanesWhoseAbsenceIsAFailure).
+//   - ABSENT from a lane this snapshot's platform version never served:
+//     nothing failed, the data was never on offer (lanesWhoseAbsenceIsNotServed).
+func laneUnusableReason(run *platform.RunContext, lane string) string {
+	switch {
+	case run.LaneDegraded(lane):
+		return ReasonSnapshotLaneDegraded
+	case !run.LaneMissing(lane):
+		return ""
+	case lanesWhoseAbsenceIsAFailure[lane]:
+		return ReasonSnapshotLaneDegraded
+	case lanesWhoseAbsenceIsNotServed[lane]:
+		return ReasonLaneNotServed
+	}
+	return ""
+}
+
 // controlsWithNoPlatformLane names controls the platform snapshot carries no
 // data for at all. They are not degraded and not empty: the lane does not
 // exist, so in platform mode there is nothing they could honestly evaluate
 // against and they must say so rather than pass.
 //
-// projectMustHaveSecurityPolicySource reads GitLab's GraphQL
-// securityPolicyProject, which the snapshot contract does not serve. A
-// CI_JOB_TOKEN cannot reach GraphQL either, so neither lane can feed it.
+// It is EMPTY today, and that is the point of keeping the mechanism. It has
+// been empty before, and entries written off on the strength of a contract
+// that had moved on were wrong. projectMustHaveSecurityPolicySource and
+// mergeRequestSettingsMustBeCompliant were written off while the platform
+// had served security_policy_project and project_details since 2026-08-27
+// (the eight merge settings since 2026-08-28), and the CLI kept reporting
+// lane_not_served over data it was already being sent. tagMustBeProtected
+// (#398) was the third: it sat here until the platform started serving the
+// tag_protection lane on 2026-12-07. All three now read their lane through
+// snapshotLaneControls above, which reports ReasonSnapshotLaneDegraded when
+// the platform says the collection FAILED and ReasonLaneNotServed when this
+// snapshot simply predates the lane (lanesWhoseAbsenceIsNotServed), instead
+// of writing them off unconditionally.
 //
-// mergeRequestSettingsMustBeCompliant reads the project payload's merge
-// settings (merge_method, squash_option, merge trains, …). The snapshot
-// carries no project_details lane, even though the platform's own
-// collector already fetches that payload and keeps one field from it, so
-// this is a gap in what is SERVED rather than in what is collected.
-// Reporting it here rather than letting the control quietly abstain is
-// what makes it visible as a platform ask instead of a mystery.
-var controlsWithNoPlatformLane = map[string]string{
-	"projectMustHaveSecurityPolicySource": ReasonLaneNotServed,
-	"mergeRequestSettingsMustBeCompliant": ReasonLaneNotServed,
-}
+// A control served by neither lane on ANY platform version belongs here
+// rather than being left to abstain unexplained: that is what makes it
+// visible as a platform ask instead of a mystery. It carries the same
+// ReasonLaneNotServed, for the same reason - the data was never on offer.
+// Whatever is added, check first that the contract has not already grown
+// the lane.
+var controlsWithNoPlatformLane = map[string]string{}
 
 // MarkDegradedSnapshotLanes flags the controls whose platform snapshot lane
 // failed collection, plus the controls the snapshot has no lane for at all.
@@ -548,17 +864,12 @@ func (r *AnalysisResult) MarkDegradedSnapshotLanes(entries []ControlEntry, run *
 		r.MarkNotEvaluable(name, reason)
 	}
 	for lane, controls := range snapshotLaneControls {
-		// Two ways a lane cannot feed its controls, reported the same way
-		// because they mean the same thing to the run: the platform said
-		// the collection failed, or the lane is absent from a payload that
-		// would carry it on any success. See lanesWhoseAbsenceIsAFailure.
-		unusable := run.LaneDegraded(lane) ||
-			(lanesWhoseAbsenceIsAFailure[lane] && run.LaneMissing(lane))
-		if !unusable {
+		reason := laneUnusableReason(run, lane)
+		if reason == "" {
 			continue
 		}
 		for _, name := range controls {
-			mark(name, ReasonSnapshotLaneDegraded)
+			mark(name, reason)
 		}
 	}
 	for name, reason := range controlsWithNoPlatformLane {
@@ -600,7 +911,8 @@ func branchListLostOnTheWire(r *AnalysisResult) bool {
 // under B, not merely an imprecise label.
 //
 // Nothing is re-collected. The IR is the one the run already built, so this
-// costs a rule evaluation and no git-host traffic. A run with no retained
+// costs a rule evaluation (two under scoring-v4, which also re-evaluates
+// the situation facts) and no git-host traffic. A run with no retained
 // pipeline (the GitHub path, or a limited analysis that never built one)
 // returns ok=false and the caller keeps the run's own verdict rather than
 // inventing an empty one.
@@ -629,7 +941,7 @@ func ReEvaluateForConfig(
 	scopedConf := *conf
 	scopedConf.PlumberConfig = pc
 
-	found := evaluatePolicies(l.WithField("scope", "per-policy"), &scopedConf, provider, pipeline)
+	found, failures := evaluatePolicies(l.WithField("scope", "per-policy"), &scopedConf, provider, pipeline)
 
 	// The same honesty rules the run applied must apply here, or a policy's
 	// verdict would include findings the run itself withheld as unevaluable.
@@ -637,7 +949,48 @@ func ReEvaluateForConfig(
 	scopedResult.Findings = found
 	scopedResult.NotEvaluable = nil
 	for k, v := range result.NotEvaluable {
+		// The merge-gate gap and an appliesTo naming an undeclared
+		// capability are decided per policy below, from its own config:
+		// the run's mark came from the local configuration.
+		if v == ReasonSnapshotLacksMergeGates || v == ReasonCapabilityUndeclared {
+			continue
+		}
 		scopedResult.MarkNotEvaluable(k, v)
+	}
+	// A policy module that failed under this configuration degrades this
+	// policy's verdict the same way it degrades the run's (#489); the
+	// scoped copy keeps its own reasons and marks, the run's are untouched.
+	scopedResult.DegradedReasons = append([]string(nil), result.DegradedReasons...)
+	// The "could not be parsed" reason is a verdict about THIS policy's
+	// own control tree, not the run's: the run's copy above is right for
+	// every other cause but this one, which this policy's own
+	// workflowsMustBeValidActive answer overrides (#517 fix round 2),
+	// the same way the ISSUE-423 findings already followed it through
+	// evaluatePolicies above.
+	if provider == configuration.ProviderGitHub {
+		applyInvalidWorkflowDegradedForPolicy(&scopedResult, len(pipeline.InvalidWorkflows), workflowsMustBeValidActive(&scopedConf))
+	}
+	applyPolicyFailures(&scopedResult, failures)
+	// Tier caveats are a statement about a CONTROL, so they belong to the
+	// policy that enables it, not to the run. Inherited from the run they
+	// were computed against the local configuration: a policy enabling an
+	// approval-rule control got no caveat, and one that disables it got
+	// someone else's (row 62). Every predicate reads only the config and
+	// the collected data, both of which are in hand here. This must run
+	// before the marking steps below, which read these caveats via
+	// StatusFor once the scoped result reaches a renderer.
+	scopedResult.ApprovalRulesTierCaveat = approvalRulesTierCaveatApplies(&scopedConf, result.ProtectionData)
+	scopedResult.MRApprovalSettingsTierCaveat = mrApprovalSettingsTierCaveatApplies(&scopedConf, result.ProtectionData)
+	scopedResult.MRSettingsPremiumCaveatFields = mrSettingsPremiumFieldsNeedingUpgrade(&scopedConf, result.ProtectionData)
+	scopedResult.SecurityPolicyTierCaveat = securityPolicyTierCaveatApplies(&scopedConf, result.SecurityPolicyData)
+	// The GitHub stats are the denominators every GitHub control's status
+	// and header are read from, and they are derived from the CONFIG
+	// (trusted owners, forbidden tags, security-job patterns). Sharing the
+	// run's pointer meant a policy's controls were judged against another
+	// configuration's denominators (row 62). Recomputed from the same IR:
+	// no collection, one walk per distinct policy configuration.
+	if provider == configuration.ProviderGitHub {
+		scopedResult.GitHubStats = AggregateGitHubStats(pipeline, pc)
 	}
 	// Inheriting the run's marks is not enough. Every marker skips controls
 	// the config it was given had DISABLED, and the run's marks were
@@ -650,12 +1003,70 @@ func ReEvaluateForConfig(
 	if provider == configuration.ProviderGitLab {
 		markPlatformLaneGapsFor(&scopedResult, &scopedConf, pc)
 	}
-	scopedResult.DropNotEvaluableFindings()
-
-	counts := map[ErrorCode]int{}
-	for _, f := range scopedResult.Findings {
-		counts[ErrorCode(f.Code)]++
+	// An enabled-but-unconfigured control (#459) asserts nothing under ANY config, but which
+	// control that is depends on the policy's own tree just like the lane gaps above: the same
+	// re-marking is needed here, against the policy's own entries, or a control this policy
+	// leaves unconfigured would be scored as a vacuous pass instead of not_evaluable.
+	var entries []ControlEntry
+	switch provider {
+	case configuration.ProviderGitLab:
+		entries = GitLabControls(pc)
+	case configuration.ProviderGitHub:
+		entries = GitHubControls(pc)
 	}
+	MarkUnconfiguredControls(&scopedResult, entries, pc, provider)
+	// The run marked a failed tag read only against the local config.
+	markTagProtectionGap(&scopedResult, entries)
+	// Likewise the merge gates a snapshot may predate, against this policy's own expectations
+	// and its own findings (the evaluation above already left unread gates out).
+	markMergeGatesGap(&scopedResult, &scopedConf)
+	// Every workflow file invalid: this policy's own workflow controls had
+	// nothing parsed to judge either (review of PR 560).
+	if provider == configuration.ProviderGitHub {
+		scopedResult.MarkNoParsedWorkflow(entries)
+	}
+	// Collection is gated, so a control this policy enables whose lane was
+	// never collected has nothing to report: mark it rather than let an
+	// empty findings list read as a pass (row 62). This is the arm GitHub
+	// was missing entirely - markPlatformLaneGapsFor above is GitLab-only
+	// by design, and GitHub's branch control passed vacuously without it.
+	MarkUncollectedLanes(&scopedResult, entries, provider)
+	// mise-en-place is not in entries (it is not a provider control), so
+	// its gap is marked against this policy's own mise block: a policy
+	// that turns mise on over a scan nobody read gets not_evaluated, not a
+	// pass.
+	markPackageManagersGap(&scopedResult, pc)
+	scopedResult.DropNotEvaluableFindings()
+	// The counters must describe the findings that survive the drop above,
+	// so this runs after it: the per-control counts on GitHubStats have to
+	// match the SCOPED findings this policy actually reports, not whatever
+	// the run computed under its own config (row 62).
+	if provider == configuration.ProviderGitHub {
+		ApplyGitHubFindingCounts(scopedResult.GitHubStats, scopedResult.Findings)
+	}
+
+	// #447: these findings are fresh out of evaluatePolicies and still carry
+	// whatever File the rule engine reported (a GitHub-style absolute path
+	// via job.OriginFile, say) - NOT yet the repo-relative form the run-level
+	// path produces via cmd/analyze_shared.go's own StampFingerprints call.
+	// The platform hashed the STAMPED (repo-relative) file of the finding it
+	// was pushed, so matching against these findings before stamping them
+	// the same way would compare against a different identity and never
+	// match. Stamping here also fills Fingerprint, which a per-policy push
+	// previously sent empty.
+	opaengine.StampFingerprints(scopedResult.Findings, conf.GitRepoRoot)
+	if conf.PlatformRun != nil && conf.PlatformRun.Context != nil {
+		MarkDismissed(scopedResult.Findings, conf.PlatformRun.Context.DismissedIssues)
+	}
+
+	// ComputeScoreForProfile runs scoring-v3's per-distinct-identity-per-code
+	// count (the same rule AggregateIssueCodeCounts applies to the
+	// run-level score, so a policy's own score and the platform's recompute
+	// over the same findings never disagree) or scoring-v4's attack-path
+	// formula, whichever ScoreProfile names; both read scopedResult.Findings,
+	// so the per-policy score and the run's score are always the same
+	// formula.
+	//
 	// The whole scoped result is returned, not just its findings. The marks
 	// computed just above are what StatusFor reads to report a control as
 	// not_evaluable, and DropNotEvaluableFindings has already removed the
@@ -663,7 +1074,47 @@ func ReEvaluateForConfig(
 	// an empty list and the RUN's marks, so a control this policy enables
 	// over a dead lane was pushed as `pass` - the drop making it look clean
 	// rather than making it honest.
-	return &scopedResult, ComputePlumberScore(counts), true
+	//
+	// Under scoring-v4 a policy is a run of its own: its score is the full
+	// v4 score over its own findings (paths, situation facts, best fix),
+	// and its findings carry the story of THOSE paths. The paths the copy
+	// inherited from the run are the local configuration's, so they are
+	// dropped before scoring rather than read by anything here.
+	scopedResult.Paths = nil
+	// The situation the copy inherited is the run's too, evaluated against
+	// the local configuration, while the facts read the same config keys as
+	// the controls (the publish actions and scripts): a policy's findings
+	// priced against another config's facts miss an impact their own facts
+	// prove, or count one they do not. Re-evaluated from the same IR under this
+	// policy's config: one more Rego evaluation per policy, no collection.
+	// The run's own situation warnings are dropped first so this policy's
+	// v3 fallback follows its own evaluation, not the run's.
+	if ScoreProfile == "v4" {
+		scopedResult.Warnings = withoutSituationWarnings(result.Warnings)
+		attachSituation(l.WithField("scope", "per-policy"), &scopedConf, provider, pipeline, &scopedResult)
+	}
+	score = ComputeScoreForProfile(ScoreProfile, &scopedResult)
+	// Gated on the computed score, never on the bare ScoreProfile: a v4
+	// request that fell back to v3 leaves every finding as the registry and
+	// the engine produced it.
+	if score.ProfileID == PlumberScoreProfileIDV4 {
+		AnnotateFindingsV4(&scopedResult)
+	}
+	return &scopedResult, score, true
+}
+
+// withoutSituationWarnings returns a fresh copy of warnings without the two
+// a situation evaluation decides ("situation facts unavailable: ..." and
+// the v3 fallback notice), so a per-policy result can record its own.
+func withoutSituationWarnings(warnings []string) []string {
+	var out []string
+	for _, w := range warnings {
+		if strings.HasPrefix(w, "situation facts unavailable:") || w == contextualScoreUnavailableWarning {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 // evaluatedPipeline returns the normalized IR this run built, from whichever

@@ -112,25 +112,86 @@ func (r *RunContext) ConfigInvalid() bool {
 	return r.Config != nil && r.Config.Available() && !r.Config.Valid
 }
 
-// ConfigAndIncludesAgree reports whether the merged configuration in use and
-// the snapshot's include attribution describe the SAME configuration.
+// ConfigErrors returns what the git host said about the INVALID merge of
+// the configuration this run evaluates, verbatim, and nothing when the
+// configuration is not INVALID (ConfigInvalid) or the host sent no message.
+// It is the resolve lane's counterpart of SnapshotMergeVerdict's errs: the
+// sentence a user needs to act (which include the platform's token cannot
+// read, which job is broken) rather than a generic "invalid".
+func (r *RunContext) ConfigErrors() []string {
+	if !r.ConfigInvalid() || len(r.Config.CiErrors) == 0 {
+		return nil
+	}
+	return append([]string(nil), r.Config.CiErrors...)
+}
+
+// Includes returns the per-include attribution for the configuration this
+// run actually evaluates, and whether any is available.
 //
-// They come from two independent lanes and only agree in one case. When the
-// checkout's digest equals the anchor, MergedYAML is the snapshot's own
-// merged_yaml and the snapshot's includes attribute exactly it
-// (SourceSnapshot). When the digests diverge, MergedYAML is the config the
-// platform resolved for THIS branch, while SnapshotIncludes still holds
-// attribution resolved against the anchor - the default branch. The resolve
-// endpoint returns no includes at all (see ResolvedConfig), so on a
-// divergent branch there is no branch-accurate attribution to be had.
+// Attribution and merged document come from two lanes, and each document
+// has exactly one list that describes it:
 //
-// Pairing them anyway is worse than having neither. A branch that adds,
-// removes or re-pins an include gets every job from that include classified
-// against the OLD attribution, so upstream jobs read as project-authored and
+//   - SourceSnapshot: MergedYAML is the snapshot's own merged_yaml, so the
+//     snapshot's includes attribute exactly it.
+//   - SourceResolved: MergedYAML is what the platform resolved for THIS
+//     branch, so only the includes the resolve response carried describe
+//     it. The endpoint serves them when it can; when it does not, there is
+//     no branch-accurate attribution to be had and this returns false.
+//
+// ok is keyed on PRESENCE, not on how many entries came back. A source that
+// served the key with zero entries is a complete answer - every job in the
+// merged document is project-authored, nothing to attribute upstream - and
+// returns ok=true with a non-nil, empty list. Only an ABSENT key (the
+// source never served attribution at all) returns ok=false. Collapsing
+// "served empty" into "not served" would abstain the include-reasoning
+// controls on a project that legitimately has no includes.
+//
+// The snapshot's list is never lent to a resolved config. It was resolved
+// against the anchor, the default branch, and a branch that adds, removes
+// or re-pins an include would get every job from that include classified
+// against the OLD attribution: upstream jobs read as project-authored and
 // vice versa. That is the fabricated-finding mode attribution exists to
 // prevent, landing on precisely the divergent branch the digest exists to
-// detect. Callers must treat attribution as unavailable when this is false.
+// detect. Callers must treat attribution as unavailable when ok is false.
+func (r *RunContext) Includes() ([]json.RawMessage, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.Config.join()
+	if r.Config == nil {
+		return nil, false
+	}
+	switch r.Config.Source {
+	case SourceSnapshot:
+		return r.SnapshotIncludes()
+	case SourceResolved:
+		if r.Config.Includes == nil {
+			return nil, false
+		}
+		return r.Config.Includes, true
+	}
+	return nil, false
+}
+
+// ConfigAndIncludesAgree reports whether the configuration in use has
+// attribution that describes IT. It is the question the include-reasoning
+// controls ask, and it is answered by Includes alone: the two are served
+// together or not at all.
 func (r *RunContext) ConfigAndIncludesAgree() bool {
+	_, ok := r.Includes()
+	return ok
+}
+
+// ConfigIsSnapshot reports whether the document this run evaluates IS the
+// snapshot's own merged_yaml.
+//
+// It is a narrower question than ConfigAndIncludesAgree and must not be
+// collapsed into it. Everything else the snapshot says ABOUT its document -
+// the git host's merge verdict above all - applies only to that document. A
+// resolve-sourced config can now arrive with attribution of its own, which
+// makes attribution available without making the snapshot's other verdicts
+// apply; it has its own, through ConfigInvalid.
+func (r *RunContext) ConfigIsSnapshot() bool {
 	if r == nil {
 		return false
 	}
@@ -247,22 +308,32 @@ func (r *RunContext) LaneMissing(field string) bool {
 	case DegradedFieldMergedYaml:
 		return snap.Data.MergedYaml == ""
 	case DegradedFieldProjectDetails:
-		// No lane carries it, so it is missing from every snapshot ever
-		// collected. Saying so plainly beats answering false and leaving a
-		// caller to conclude the data was there.
-		return true
+		return snap.Data.ProjectDetails == nil
+	case DegradedFieldSecurityPolicyProject:
+		return snap.Data.SecurityPolicyProject == nil
+	case DegradedFieldMembers:
+		return snap.Data.Members == nil
+	case DegradedFieldTagProtection:
+		return snap.Data.TagProtection == nil
 	}
 	return false
 }
 
 // SnapshotIncludes returns the snapshot's per-include attribution, and
-// whether the platform supplied any. A false second return is the state
-// that forces the include-reasoning controls to not_evaluable: without
-// attribution a component's job is indistinguishable from one the project
-// wrote, which fabricates findings rather than merely hiding them.
+// whether the platform supplied any. It describes the SNAPSHOT's document,
+// so callers evaluating a configuration want Includes, which pairs each
+// source with the attribution that belongs to it. Without attribution a
+// component's job is indistinguishable from one the project wrote, which
+// fabricates findings rather than merely hiding them.
+//
+// ok answers whether the snapshot carries the key at all, not whether it
+// carries any entries: a snapshot served with includes: [] is a complete,
+// known-empty answer and returns ok=true with a non-nil empty list. Only a
+// snapshot with no Data, or one whose Includes key was never served
+// (nil), returns ok=false.
 func (r *RunContext) SnapshotIncludes() ([]json.RawMessage, bool) {
 	snap := r.Snapshot()
-	if snap.Data == nil || len(snap.Data.Includes) == 0 {
+	if snap.Data == nil || snap.Data.Includes == nil {
 		return nil, false
 	}
 	return snap.Data.Includes, true
@@ -277,6 +348,128 @@ func (r *RunContext) SnapshotCIConfigPath() string {
 		return ""
 	}
 	return strings.TrimSpace(snap.Data.CiConfigPath)
+}
+
+// SnapshotMergeVerdict returns the git host's OWN answer about the
+// snapshot's merged_yaml - its status ("VALID" / "INVALID") and the merge
+// errors that go with it - and whether the platform served either.
+//
+// It is the only place a snapshot-path run can learn that verdict.
+// StartRunConfigResolution starts every resolution Valid and never clears
+// the flag when the merged configuration comes from the snapshot, so a
+// caller synthesizing the status locally can only ever say VALID there: a
+// snapshot whose merge GitLab itself rejected reads as a clean config,
+// with the jobs that failed to merge simply absent and every control
+// passing over what is left.
+//
+// The verdict describes the SNAPSHOT's document. A caller evaluating a
+// different one (a digest-divergent branch, resolved by the platform for
+// this run) must not attach it - see RunContext.ConfigIsSnapshot, which
+// decides exactly that question.
+//
+// The error slice is copied: the snapshot is shared for the whole run and
+// a caller that appends to what it is handed would edit it.
+func (r *RunContext) SnapshotMergeVerdict() (status string, errs []string, served bool) {
+	snap := r.Snapshot()
+	if snap.Data == nil {
+		return "", nil, false
+	}
+	status = strings.TrimSpace(snap.Data.MergedYamlStatus)
+	if len(snap.Data.CiErrors) > 0 {
+		errs = append([]string(nil), snap.Data.CiErrors...)
+	}
+	return status, errs, status != "" || len(errs) > 0
+}
+
+// SnapshotRawConfig returns the project's own UNMERGED root CI file as the
+// platform served it, and whether it may be used.
+//
+// It closes the gap a run with no checkout of the analyzed project has: the
+// merged pipeline comes from the platform, but the pre-merge document
+// pipelineMustNotOverrideJobVariables compares against is unreadable, and
+// that control fails silently without it rather than loudly.
+//
+// A false second return keeps that honest gap rather than closing it with
+// something weaker. Three states produce one:
+//
+//   - The lane is DEGRADED: the platform fetched the file and could not
+//     serve it faithfully (its own size cap), so what is on offer is a
+//     truncation, and an incomplete root file yields fewer hardcoded jobs
+//     and fewer overridden variables - a silent pass, the one direction the
+//     abstention exists to prevent.
+//   - Nothing was served at all.
+//   - The configuration under evaluation is not the one the file was
+//     collected beside: see anchorCoversEvaluatedConfig.
+func (r *RunContext) SnapshotRawConfig() (string, bool) {
+	if !r.Engaged() {
+		return "", false
+	}
+	snap := r.Snapshot()
+	if snap.Data == nil || snap.Data.RawConfig == "" {
+		return "", false
+	}
+	if r.LaneDegraded(DegradedFieldRawConfig) {
+		return "", false
+	}
+	if !r.anchorCoversEvaluatedConfig() {
+		return "", false
+	}
+	return snap.Data.RawConfig, true
+}
+
+// anchorCoversEvaluatedConfig reports whether the merged configuration this
+// run evaluates was produced from the SAME commit the snapshot's raw_config
+// was collected at.
+//
+// It is a question about two documents, not about branches, and only the
+// commit answers it. The served file is the root config at the anchor; the
+// merged pipeline beside it may have been resolved by the platform for this
+// run at a different commit, and pairing two revisions does not degrade a
+// verdict, it invents one: policies/job_variable_override.rego reads the
+// root file directly (localVariables, localGlobalVariables), so a protected
+// variable removed in the analysed commit is still reported as an ISSUE-205
+// CRITICAL, and one added in it is missed. Every finding the root file
+// carries also points at line numbers in a file that commit does not have.
+//
+// A same-BRANCH check does not answer it. A run with no checkout has no
+// local digest (cmd/platform_mode.go computes none), so it is always
+// divergent and its config is resolved at the job's own commit: on the
+// anchor's own ref, every commit made since the snapshot was collected
+// would be analysed against an older copy of its CI file. That population -
+// "the CI file changed, so the pipeline ran" - is the common one, not a
+// corner, which is why the ref is not consulted at all.
+//
+// The two sources agree on what the evaluated commit is:
+//
+//   - SourceSnapshot: the merged document IS the anchor's own merged_yaml
+//     (StartRunConfigResolution takes that path only when the checkout's
+//     digest equals the anchor's), so the file beside it is the file that
+//     produced it.
+//   - SourceResolved: the platform resolved this run's config at
+//     ResolvedSha, and only an exact match with the anchor makes the served
+//     file that commit's.
+//
+// An empty anchor sha never covers anything: "unknown" is not "the same".
+// The comparison is on the full sha both sides carry; an abbreviated one
+// would not match, which errs toward the abstention.
+func (r *RunContext) anchorCoversEvaluatedConfig() bool {
+	if r == nil || r.Config == nil {
+		return false
+	}
+	// ResolvedSha is written by the resolving goroutine, so this must join
+	// before reading it. AnchorSha is set synchronously and needs no join.
+	r.Config.join()
+	anchorSha := strings.TrimSpace(r.Config.AnchorSha)
+	if anchorSha == "" {
+		return false
+	}
+	switch r.Config.Source {
+	case SourceSnapshot:
+		return true
+	case SourceResolved:
+		return strings.EqualFold(anchorSha, strings.TrimSpace(r.Config.ResolvedSha))
+	}
+	return false
 }
 
 // LaneDegraded reports whether a named snapshot lane failed collection on
@@ -299,6 +492,28 @@ func (r *RunContext) DegradedLanes() []string {
 	out := append([]string(nil), snap.Data.DegradedFields...)
 	sort.Strings(out)
 	return out
+}
+
+// CarriedLanes returns the snapshot lanes the platform carried from an
+// earlier pass, sorted, and the oldest of their pass times. Empty names
+// (and a zero time) when nothing was carried. Platform ruling R1,
+// 2026-11-06 (carried snapshot lanes): reporting only, a carried lane still
+// evaluates.
+func (r *RunContext) CarriedLanes() ([]string, time.Time) {
+	snap := r.Snapshot()
+	if snap.Data == nil || len(snap.Data.CarriedFields) == 0 {
+		return nil, time.Time{}
+	}
+	names := make([]string, 0, len(snap.Data.CarriedFields))
+	var oldest time.Time
+	for name, at := range snap.Data.CarriedFields {
+		names = append(names, name)
+		if len(names) == 1 || at.Before(oldest) {
+			oldest = at
+		}
+	}
+	sort.Strings(names)
+	return names, oldest
 }
 
 // DegradationKnowable reports whether this run can distinguish an honestly
@@ -346,6 +561,11 @@ func (r *RunContext) Describe() []string {
 		out = append(out, "snapshot collected_at: "+collected)
 	} else {
 		out = append(out, "snapshot: none cached for this project yet")
+	}
+	// A carried lane evaluates on a value older than collected_at (platform
+	// ruling R1, 2026-11-06, carried snapshot lanes); name it and its date.
+	if carried, oldest := r.CarriedLanes(); len(carried) > 0 {
+		out = append(out, "snapshot lanes carried from "+oldest.UTC().Format(time.RFC3339)+": "+strings.Join(carried, ", "))
 	}
 	if missing := r.MissingSnapshotFields(); len(missing) > 0 {
 		out = append(out, "snapshot missing lanes: "+strings.Join(missing, ", "))
@@ -419,12 +639,22 @@ func (r *RunContext) describeConfig() []string {
 			how = "served from the platform cache"
 		}
 		line := fmt.Sprintf("ci config source: platform resolve endpoint, %s at %s", how, shortDigest(c.ResolvedSha))
+		// Whether attribution came with it decides whether the include
+		// controls could run, which is the next thing the reader of this
+		// line wants to know. A non-nil Includes means the endpoint served
+		// the key, zero entries included; a nil one means it did not.
+		if c.Includes != nil {
+			line += ", includes served"
+		}
 		if !c.Valid {
 			line += " - the git host reports this config as INVALID"
 		}
 		out = append(out, line)
 	case SourceUnavailable:
 		out = append(out, "ci config source: UNAVAILABLE ("+r.UnavailableReason()+") - controls reading the merged config report not_evaluable")
+		if r.UnavailableReason() == ReasonForkPipeline {
+			out = append(out, "  note: merge request from a fork: the configuration under review lives in the source project, which the platform cannot resolve against this one; the pipeline controls run again once the change is merged")
+		}
 	}
 	return out
 }

@@ -2,11 +2,13 @@ package control
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/getplumber/plumber/configuration"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 	"github.com/getplumber/plumber/internal/ir"
+	"github.com/getplumber/plumber/utils"
 )
 
 // AggregateGitHubStats walks the normalized pipeline IR once and
@@ -22,7 +24,8 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 	if pipeline == nil {
 		return &GitHubAnalysisStats{}
 	}
-	stats := &GitHubAnalysisStats{}
+	stats := &GitHubAnalysisStats{WorkflowLockfilePath: pipeline.WorkflowLockfilePath}
+	stats.MiseConfigsTotal, stats.MiseToolsTotal = MiseTotals(pipeline.Mise)
 
 	gh := pc.ControlsFor("github")
 	trustedOwners := defaultTrustedActionOwners
@@ -31,11 +34,19 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 	}
 	forbiddenTags := defaultForbiddenImageTags
 	pinnedByDigestRequired := false
+	// The exemption reads the configured tags as written: the rules see no
+	// forbidden tag when none is configured, so the defaults above must not
+	// exempt anything the rules still judge.
+	var exempt imageExemption
 	if gh.ContainerImageMustNotUseForbiddenTags != nil {
 		if len(gh.ContainerImageMustNotUseForbiddenTags.Tags) > 0 {
 			forbiddenTags = gh.ContainerImageMustNotUseForbiddenTags.Tags
 		}
 		pinnedByDigestRequired = gh.ContainerImageMustNotUseForbiddenTags.IsPinnedByDigestRequired()
+		exempt = imageExemption{
+			images: gh.ContainerImageMustNotUseForbiddenTags.ExemptImages,
+			tags:   gh.ContainerImageMustNotUseForbiddenTags.Tags,
+		}
 	}
 	securityPatterns := defaultSecurityJobPatterns
 	if gh.SecurityJobsMustNotBeWeakened != nil && len(gh.SecurityJobsMustNotBeWeakened.SecurityJobPatterns) > 0 {
@@ -95,15 +106,18 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 			}
 		}
 
-		// Container images: job-level + services.
+		// Container images: job-level, the job's docker:// steps, services.
 		if job.Image != nil {
-			stats.ImagesTotal++
-			countImage(imageRef(*job.Image), forbiddenTags, &stats.ImagesPinnedByDigest, &stats.ImagesUsingForbidden)
+			countJobImage(stats, *job.Image, forbiddenTags, exempt)
+		}
+		for j := range job.StepImages {
+			countJobImage(stats, job.StepImages[j], forbiddenTags, exempt)
 		}
 		for j := range job.Services {
-			stats.ImagesTotal++
-			countImage(imageRef(job.Services[j]), forbiddenTags, &stats.ImagesPinnedByDigest, &stats.ImagesUsingForbidden)
+			countJobImage(stats, job.Services[j], forbiddenTags, exempt)
 		}
+
+		countCacheWriteExemption(stats, job, gh.UntrustedTriggersMustNotWriteCache)
 
 		// Docker-in-Docker services.
 		if jobHasDinD(job) {
@@ -139,6 +153,11 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 		for k := range job.Uses {
 			use := &job.Uses[k]
 			ref := use.Uses
+			// A docker:// step runs an image, not an action: ISSUE-701
+			// skips it and the image counters below count it (#571).
+			if strings.HasPrefix(ref, "docker://") {
+				continue
+			}
 			if use.Metadata != nil {
 				if use.Metadata.RepoArchived {
 					stats.ActionRefsArchived++
@@ -153,12 +172,25 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 					stats.ActionRefsAbsentUpstream++
 				}
 			}
+			if use.Nested {
+				stats.ActionRefsNested++
+			}
 			if ownerOf(ref) != "" && isTrustedOwner(ref, trustedOwners) {
 				stats.ActionRefsExempt++
 				continue
 			}
 			stats.ActionRefsTotal++
-			if !isShaPinned(ref) {
+			switch {
+			case isShaPinned(ref):
+			case isImmutableReleaseTag(use.Metadata):
+				stats.ActionRefsImmutableRelease = append(stats.ActionRefsImmutableRelease, PinnedRef{
+					Job: job.Name, Uses: ref, Line: use.Line, PinnedVia: PinnedViaImmutableRelease,
+				})
+			case use.LockedByLockfile:
+				stats.ActionRefsWorkflowLockfile = append(stats.ActionRefsWorkflowLockfile, PinnedRef{
+					Job: job.Name, Uses: ref, Line: use.Line, PinnedVia: PinnedViaWorkflowLockfile,
+				})
+			default:
 				stats.ActionRefsUnpinned++
 			}
 		}
@@ -176,7 +208,13 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 				stats.ActionRefsExempt++
 			} else {
 				stats.ActionRefsTotal++
-				if !isShaPinned(ref) {
+				switch {
+				case isShaPinned(ref):
+				case isImmutableReleaseTag(job.ReusableWorkflowMetadata):
+					stats.ActionRefsImmutableRelease = append(stats.ActionRefsImmutableRelease, PinnedRef{
+						Job: job.Name, Uses: ref, PinnedVia: PinnedViaImmutableRelease,
+					})
+				default:
 					stats.ActionRefsUnpinned++
 				}
 			}
@@ -192,6 +230,7 @@ func AggregateGitHubStats(pipeline *ir.NormalizedPipeline, pc *configuration.Plu
 	_ = pinnedByDigestRequired
 
 	stats.WorkflowsTotal = len(workflowsSeen)
+	stats.WorkflowFilesInvalid = len(pipeline.InvalidWorkflows)
 	// WorkflowsWithDangerousTrigger is set from the emitted ISSUE-802
 	// findings in ApplyGitHubFindingCounts, not from a structural scan
 	// here — the rule's fork-guard logic lives in Rego (#235 follow-up).
@@ -313,6 +352,14 @@ var defaultSecurityJobPatterns = []string{
 // cannot drift from the findings.
 var shaRefRegex = regexp.MustCompile(`@[0-9a-fA-F]{40}$`)
 
+// isImmutableReleaseTag mirrors _is_immutable_release_tag in
+// action_unpinned.rego: a tag backed by an immutable release, not
+// shadowed by a same-named branch. Nil metadata (enrichment did not run
+// or learned nothing) is never accepted.
+func isImmutableReleaseTag(md *ir.ActionMetadata) bool {
+	return md != nil && md.RefKind == "tag" && md.RefIsImmutableRelease && !md.RefIsAmbiguous
+}
+
 func ownerOf(ref string) string {
 	if i := strings.IndexByte(ref, '/'); i > 0 {
 		return ref[:i]
@@ -320,18 +367,98 @@ func ownerOf(ref string) string {
 	return ""
 }
 
+// isTrustedOwner mirrors _is_trusted_owner in action_unpinned.rego:
+// the reference sits below an entry (`owner`, `owner/repo` or a deeper
+// path). Owner and repository compare without regard to case, as GitHub
+// resolves them; a path below them compares exactly. strings.ToLower
+// matches Rego's lower().
 func isTrustedOwner(ref string, trustedOwners []string) bool {
-	owner := ownerOf(ref)
+	head := strings.Split(strings.SplitN(ref, "@", 2)[0], "/")
 	for _, t := range trustedOwners {
-		if owner == t {
+		prefix := strings.Split(t, "/")
+		if len(head) > len(prefix) && segmentsMatch(prefix, head) {
 			return true
 		}
 	}
 	return false
 }
 
+func segmentsMatch(prefix, head []string) bool {
+	for i, want := range prefix {
+		got := head[i]
+		if i < 2 {
+			want, got = strings.ToLower(want), strings.ToLower(got)
+		}
+		if want != got {
+			return false
+		}
+	}
+	return true
+}
+
 func isShaPinned(ref string) bool {
 	return shaRefRegex.MatchString(ref)
+}
+
+// countCacheWriteExemption lists a job ISSUE-705 would flag (cache write
+// granted on an untrusted trigger) that the control's exemptWorkflows or
+// exemptJobs skip, so the accepted risk shows in the output instead of
+// hiding the job.
+func countCacheWriteExemption(stats *GitHubAnalysisStats, job *ir.Job, c *configuration.CacheWriteControlConfig) {
+	if c == nil || job.CacheMode == nil {
+		return
+	}
+	if len(utils.CacheWriteRiskyTriggers(job.CacheMode.Effective, effectiveTriggers(job))) == 0 {
+		return
+	}
+	if utils.CacheWriteExempt(c.ExemptWorkflows, c.ExemptJobs, job.Name, job.OriginFile) {
+		stats.CacheWriteExempted = append(stats.CacheWriteExempted, job.Name)
+		slices.Sort(stats.CacheWriteExempted)
+	}
+}
+
+// effectiveTriggers is the events a job runs on: its own, and for a
+// reusable workflow (workflow_call) each caller's instead. Mirrors
+// _effective_triggers in policies/cache_poisoning.rego.
+func effectiveTriggers(job *ir.Job) []string {
+	var out []string
+	for _, t := range job.Triggers {
+		if t != "workflow_call" {
+			out = append(out, t)
+		}
+	}
+	if slices.Contains(job.Triggers, "workflow_call") {
+		for _, c := range job.Callers {
+			out = append(out, c.Triggers...)
+		}
+	}
+	return out
+}
+
+// imageExemption is the exemptImages list with the configured forbidden
+// tags: an image is exempt on one of those tags only.
+type imageExemption struct {
+	images, tags []string
+}
+
+// countJobImage adds one container image to the image counters. An exempt
+// image (exemptImages entry on a forbidden tag) is judged by neither
+// ISSUE-102 nor ISSUE-103, so it stays out of "using forbidden" and "not
+// pinned", and is listed so the exemption shows in the output instead of
+// hiding the image.
+func countJobImage(stats *GitHubAnalysisStats, img ir.Image, forbiddenTags []string, exempt imageExemption) {
+	stats.ImagesTotal++
+	ref := imageRef(img)
+	if !utils.ImageExempt(exempt.images, exempt.tags, img.Registry, img.Name, img.Tag) {
+		countImage(ref, forbiddenTags, &stats.ImagesPinnedByDigest, &stats.ImagesUsingForbidden)
+		return
+	}
+	if strings.Contains(ref, "@sha256:") {
+		stats.ImagesPinnedByDigest++
+	} else {
+		stats.ImagesExemptUnpinned++
+	}
+	stats.ImagesExempted = append(stats.ImagesExempted, ref)
 }
 
 func countImage(image string, forbiddenTags []string, pinned, forbidden *int) {

@@ -1,6 +1,7 @@
 package platform
 
 import (
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -118,10 +119,27 @@ type ConfigResolution struct {
 	// platform's cache rather than freshly resolved.
 	FromCache bool
 
+	// Includes is the per-include attribution the resolve endpoint served
+	// for MergedYAML. It is nil when the config came from the snapshot
+	// (whose own list the snapshot carries) or when the resolve endpoint
+	// served no "includes" key at all (an older platform). It is non-nil,
+	// possibly empty, when the endpoint DID serve the key: a served empty
+	// list is a complete answer (this merged_yaml has zero includes), not
+	// an unknown one, and must not be collapsed into the nil case. Read
+	// through RunContext.Includes, which pairs each source with its
+	// attribution and preserves this nil/non-nil distinction.
+	Includes []json.RawMessage
+
 	// Valid is false when the git host reported the CI config merge as
 	// INVALID. That is a user error in their own config, not a resolution
 	// failure, and MergedYAML may then be empty.
 	Valid bool
+	// CiErrors is what the git host said about an INVALID merge, verbatim,
+	// as the resolve endpoint served it (ResolvedConfig.CiErrors). Nil on a
+	// VALID merge, on a snapshot-sourced config (the snapshot's own verdict
+	// travels through RunContext.SnapshotMergeVerdict) and when the host
+	// sent no message.
+	CiErrors []string
 
 	// Reason names why Source is SourceUnavailable, using the platform's
 	// own vocabulary (ReasonResolutionUnavailable / ReasonResolverBusy) so
@@ -308,6 +326,14 @@ func completeFromResolve(out *ConfigResolution, c resolver, projectPath, sha str
 	out.ResolvedSha = resolved.ResolvedSha
 	out.FromCache = resolved.Source == "cache"
 	out.Valid = resolved.Valid
+	if len(resolved.CiErrors) > 0 {
+		out.CiErrors = append([]string(nil), resolved.CiErrors...)
+	}
+	// Attribution for the document just returned. It describes THIS
+	// merged_yaml, so it travels with it, and the assignment carries the
+	// wire decode's nil (key absent) vs non-nil (key served, zero entries
+	// included) distinction straight through - see ResolvedConfig.Includes.
+	out.Includes = resolved.Includes
 	// An INVALID merge is a real answer about the user's own config, not an
 	// unavailable resolution: keep Source as resolved so the run reports
 	// "your CI config does not merge", which is actionable, rather than

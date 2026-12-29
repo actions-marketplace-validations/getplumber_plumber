@@ -7,6 +7,7 @@ import (
 	"github.com/getplumber/plumber/configuration"
 	"github.com/getplumber/plumber/gitlab"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
+	"github.com/getplumber/plumber/internal/ir"
 	"github.com/getplumber/plumber/internal/platform"
 )
 
@@ -106,6 +107,97 @@ func TestIncludeAttributionDegradesWhenTheConfigIsNotTheSnapshots(t *testing.T) 
 				t.Error("branchMustBeProtected reads the protection API, not the pipeline; it must stay evaluable")
 			}
 		})
+	}
+}
+
+// The other half of the same rule: attribution that DOES describe the
+// configuration in use must be used, wherever it came from.
+//
+// The resolve endpoint serves an includes list for the document it returns,
+// and the CLI dropped it, so every resolve-sourced run abstained on the
+// three include controls even though branch-accurate attribution had just
+// been handed to it. That is the normal shape of a CI job with no checkout
+// digest, so the abstention was permanent rather than exceptional. The
+// snapshot's list is still never borrowed: only what the resolve response
+// itself carried counts here.
+func TestResolveServedIncludesRestoreAttribution(t *testing.T) {
+	// The snapshot's own list is present throughout, and describes the
+	// anchor. It must not be what unblocks (or blocks) anything below.
+	anchorIncludes := oneInclude()
+	served := []json.RawMessage{json.RawMessage(`{"location":"gitlab.com/c/branch@2.0.0","type":"component"}`)}
+
+	attributionControls := []string{
+		"pipelineMustNotIncludeHardcodedJobs",
+		"includesMustBeUpToDate",
+		"externalRefsMustNotCollide",
+	}
+
+	// Whether the SNAPSHOT carries a list of its own is irrelevant to a
+	// resolve-sourced run, and both states are real: a project analysed
+	// before its first snapshot include collection has none. Only what the
+	// resolve response carried decides.
+	for _, snapshotState := range []struct {
+		name     string
+		includes []json.RawMessage
+	}{
+		{"snapshot carrying its own anchor list", anchorIncludes},
+		{"snapshot carrying no list at all", nil},
+	} {
+		t.Run("a resolved config with its own includes evaluates them, "+snapshotState.name, func(t *testing.T) {
+			result := &AnalysisResult{}
+			conf := confWithControls(platformRun(platform.SourceResolved, "stages: [build]", snapshotState.includes))
+			conf.PlatformRun.Config.Includes = served
+
+			markPlatformLaneGaps(result, conf)
+
+			for _, name := range attributionControls {
+				if reason, marked := result.NotEvaluable[name]; marked {
+					t.Errorf("%s marked %q: the resolve endpoint served attribution for the config being evaluated", name, reason)
+				}
+			}
+		})
+	}
+
+	t.Run("a resolved config the endpoint served no includes for still degrades", func(t *testing.T) {
+		result := &AnalysisResult{}
+		conf := confWithControls(platformRun(platform.SourceResolved, "stages: [build]", anchorIncludes))
+
+		markPlatformLaneGaps(result, conf)
+
+		for _, name := range attributionControls {
+			if reason := result.NotEvaluable[name]; reason != ReasonIncludeAttributionUnavailable {
+				t.Errorf("%s reason = %q, want %q: the snapshot's list describes the anchor, not this branch",
+					name, reason, ReasonIncludeAttributionUnavailable)
+			}
+		}
+	})
+}
+
+// TestResolveServedEmptyIncludesIsCompleteAttribution pins the other half
+// of the fix: an EMPTY served includes list is a complete, known answer
+// (this branch's merged config has zero includes, every job is
+// project-authored) and must evaluate the include-reasoning controls
+// normally, exactly like a non-empty served list does. Before the fix, an
+// empty list read the same as no list at all and left these controls
+// abstaining with ReasonIncludeAttributionUnavailable forever.
+func TestResolveServedEmptyIncludesIsCompleteAttribution(t *testing.T) {
+	anchorIncludes := oneInclude()
+	attributionControls := []string{
+		"pipelineMustNotIncludeHardcodedJobs",
+		"includesMustBeUpToDate",
+		"externalRefsMustNotCollide",
+	}
+
+	result := &AnalysisResult{}
+	conf := confWithControls(platformRun(platform.SourceResolved, "stages: [build]", anchorIncludes))
+	conf.PlatformRun.Config.Includes = []json.RawMessage{}
+
+	markPlatformLaneGaps(result, conf)
+
+	for _, name := range attributionControls {
+		if reason, marked := result.NotEvaluable[name]; marked {
+			t.Errorf("%s marked %q: a served EMPTY list is a complete answer, not an unavailable one", name, reason)
+		}
 	}
 }
 
@@ -321,6 +413,126 @@ func TestPerPolicyMarkingUsesThePolicysOwnControls(t *testing.T) {
 	}
 }
 
+// TestPerPolicyMarkingCoversTheGitHubArm_Row62 is the sibling of the test
+// above for the provider it leaves out.
+//
+// markPlatformLaneGapsFor is GitLab-only by design: every reason it knows
+// about describes a GitLab snapshot lane or a GitLab include resolution. So
+// a GitHub policy got no per-policy marking at all, and GitHub's failure
+// direction is worse than GitLab's. A GitLab settings control with no
+// collected data abstains with no reason; GitHub's branchMustBeProtected
+// iterates an empty branch list and PASSES, so a policy enabling it over a
+// lane this run never fetched was pushed a clean verdict.
+//
+// The run here is the ordinary platform-mode one: the local configuration
+// does not enable the control, so its lane was never gated open, while the
+// resolved policy does enable it (platform decision row 62).
+func TestPerPolicyMarkingCoversTheGitHubArm_Row62(t *testing.T) {
+	on := true
+	local := &configuration.PlumberConfig{Version: "2.0"}
+	policyEnables := &configuration.PlumberConfig{
+		Version: "2.0",
+		GitHub: &configuration.ProviderConfig{Controls: configuration.ControlsConfig{
+			BranchMustBeProtected: &configuration.BranchProtectionControlConfig{
+				Enabled:      &on,
+				NamePatterns: []string{"main"},
+			},
+		}},
+	}
+	conf := &configuration.Configuration{PlumberConfig: local}
+
+	// No CollectedLanes: the branch-protection fetch never happened.
+	result := &AnalysisResult{
+		CiValid:        true,
+		GitHubPipeline: &ir.NormalizedPipeline{Provider: ir.ProviderGitHub, ProjectPath: "acme/app"},
+	}
+
+	scoped, _, ok := ReEvaluateForConfig(result, conf, configuration.ProviderGitHub, policyEnables)
+	if !ok {
+		t.Fatal("a GitHub run retaining its IR must re-evaluate")
+	}
+
+	if reason := scoped.NotEvaluable[controlBranchMustBeProtected]; reason != ReasonLaneNotCollected {
+		t.Fatalf("reason = %q, want %q", reason, ReasonLaneNotCollected)
+	}
+	var entry ControlEntry
+	for _, e := range GitHubControls(policyEnables) {
+		if e.ControlName == controlBranchMustBeProtected {
+			entry = e
+		}
+	}
+	if status := StatusFor(entry, scoped, 0); status != StatusError {
+		t.Errorf("status = %q, want %q: an empty findings list over an uncollected lane is not a pass", status, StatusError)
+	}
+}
+
+// TestReEvaluateForConfig_Row62_GitHubStatsFollowThePolicy covers the same
+// row-62 gap as the tier caveats (65bc3f6) for GitHubStats: the denominators
+// every GitHub control's status and header are read from are derived from
+// the CONFIG (forbidden tags, trusted owners, security-job patterns), so a
+// scoped result sharing the run's *GitHubAnalysisStats pointer judges a
+// policy's controls against another configuration's denominators.
+//
+// The run leaves containerImageMustNotUseForbiddenTags at its default (the
+// image's "latest" tag is forbidden under the built-in list), while the
+// policy configures its own tags list that does not include "latest" - the
+// scoped ImagesUsingForbidden must reflect the POLICY's list, not the run's.
+// The run's own GitHubStats is seeded with a value neither the default nor
+// the policy config would produce, so the assertion only passes if a fresh
+// stats object was aggregated rather than the run's pointer inherited.
+//
+// UnverifiedScriptsFound is seeded the same stale way to cover the finding-
+// count half: ApplyGitHubFindingCounts must run against the SCOPED findings
+// (none here trigger ISSUE-per-script), not carry over the run's number.
+func TestReEvaluateForConfig_Row62_GitHubStatsFollowThePolicy(t *testing.T) {
+	local := &configuration.PlumberConfig{Version: "2.0"}
+	policyConf := &configuration.PlumberConfig{
+		Version: "2.0",
+		GitHub: &configuration.ProviderConfig{Controls: configuration.ControlsConfig{
+			ContainerImageMustNotUseForbiddenTags: &configuration.ImageForbiddenTagsControlConfig{
+				Tags: []string{"custom-tag"},
+			},
+		}},
+	}
+	conf := &configuration.Configuration{PlumberConfig: local}
+
+	pipeline := &ir.NormalizedPipeline{
+		Provider:    ir.ProviderGitHub,
+		ProjectPath: "acme/app",
+		Jobs: []ir.Job{
+			{Name: "build", Image: &ir.Image{Name: "foo", Tag: "latest"}},
+		},
+	}
+
+	result := &AnalysisResult{
+		CiValid:        true,
+		GitHubPipeline: pipeline,
+		// The run's own stats, seeded with values neither the default nor
+		// the policy config produce, so an inherited pointer is caught.
+		GitHubStats: &GitHubAnalysisStats{ImagesUsingForbidden: 1, UnverifiedScriptsFound: 7},
+	}
+
+	scoped, _, ok := ReEvaluateForConfig(result, conf, configuration.ProviderGitHub, policyConf)
+	if !ok {
+		t.Fatal("a GitHub run retaining its IR must re-evaluate")
+	}
+
+	if scoped.GitHubStats == result.GitHubStats {
+		t.Fatal("scoped.GitHubStats must not be the run's own pointer: each policy needs its own denominators")
+	}
+	if scoped.GitHubStats.ImagesUsingForbidden != 0 {
+		t.Errorf("ImagesUsingForbidden = %d, want 0: the policy's tags list does not forbid \"latest\"",
+			scoped.GitHubStats.ImagesUsingForbidden)
+	}
+	if scoped.GitHubStats.UnverifiedScriptsFound != 0 {
+		t.Errorf("UnverifiedScriptsFound = %d, want 0: it must be recomputed from the SCOPED findings, "+
+			"not inherited from the run's stale stats", scoped.GitHubStats.UnverifiedScriptsFound)
+	}
+	if result.GitHubStats.ImagesUsingForbidden != 1 {
+		t.Error("the run's own GitHubStats must be left untouched by the policy's re-evaluation")
+	}
+}
+
 // TestFailedIncludeResolutionDegradesAttributionControls covers the state a
 // runner holding only a job token lands in on every run: the snapshot serves
 // includes[] and they do describe this configuration, but resolving each
@@ -458,17 +670,21 @@ func TestFailedUpstreamProbeDegradesRefConfusion(t *testing.T) {
 // be completed therefore leaves the control reporting a clean pass over
 // includes it never compared against anything.
 //
-// Both lookups hit the include's SOURCE project, so a token scoped to the
-// analyzed project loses them first, and a tokenless run loses all of them.
+// This is the STANDALONE half: a token scoped to the analyzed project loses
+// both lookups first, because they hit the include's SOURCE project, and a
+// tokenless run loses all of them. In a linked run the platform makes both
+// queries instead, so an unserved one is a platform gap rather than a
+// failed probe - see TestLinkedRunVersionObservationMissingDegradesUpToDate.
 func TestFailedVersionLookupDegradesUpToDate(t *testing.T) {
-	conf := confWithControls(platformRun(platform.SourceSnapshot, "stages: [build]", oneInclude()))
-
 	failed := &AnalysisResult{
+		CiValid: true,
 		PipelineOriginData: &gitlab.GitlabPipelineOriginData{
 			VersionLookupsFailed: []string{"vendor/components"},
 		},
 	}
-	markPlatformLaneGaps(failed, conf)
+	// No PlatformRun: this is the mode where the CLI makes the lookup
+	// itself and it can genuinely fail.
+	MarkOwnCollectionGaps(failed, nil)
 
 	reason, marked := failed.NotEvaluable["includesMustBeUpToDate"]
 	if !marked {
@@ -479,5 +695,34 @@ func TestFailedVersionLookupDegradesUpToDate(t *testing.T) {
 	}
 	if _, marked := failed.NotEvaluable["externalRefsMustNotCollide"]; marked {
 		t.Error("a failed version lookup says nothing about whether a ref is ambiguous")
+	}
+}
+
+// TestLinkedRunVersionObservationMissingDegradesUpToDate is
+// TestFailedVersionLookupDegradesUpToDate's linked-mode counterpart. In this
+// mode the catalogue query and the tag listing are the PLATFORM's to make,
+// against a source project this job holds no credential for; when the
+// platform does not serve one, nothing was attempted and nothing failed, so
+// the reason must name the platform rather than send an operator to check a
+// token that was never involved.
+func TestLinkedRunVersionObservationMissingDegradesUpToDate(t *testing.T) {
+	conf := confWithControls(platformRun(platform.SourceSnapshot, "stages: [build]", oneInclude()))
+
+	failed := &AnalysisResult{
+		PipelineOriginData: &gitlab.GitlabPipelineOriginData{
+			VersionObservationsMissing: []string{"vendor/components"},
+		},
+	}
+	markPlatformLaneGaps(failed, conf)
+
+	reason, marked := failed.NotEvaluable["includesMustBeUpToDate"]
+	if !marked {
+		t.Fatal("an include whose latest version the platform never served must not be reported up to date")
+	}
+	if reason != ReasonPlatformObservationMissing {
+		t.Errorf("reason = %q, want %q", reason, ReasonPlatformObservationMissing)
+	}
+	if _, marked := failed.NotEvaluable["externalRefsMustNotCollide"]; marked {
+		t.Error("a missing version observation says nothing about whether a ref is ambiguous")
 	}
 }

@@ -11,12 +11,11 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
-// TestStarterCachePoisoningMatchesEmbeddedDefault deep-compares the wizard's
-// cache-poisoning inventories against the shipped .plumber.yaml. The
-// key-only TestStarterGitHubControlsMatchEmbeddedDefault does not catch
-// list-content drift; this does, so `plumber init` never emits a weaker or
-// noisier control than the embedded default.
-func TestStarterCachePoisoningMatchesEmbeddedDefault(t *testing.T) {
+// TestStarterCacheWriteMatchesEmbeddedDefault deep-compares the wizard's
+// untrusted-trigger cache write control against the shipped .plumber.yaml:
+// enabled, with no exemption (an exemption is an org's own accepted risk,
+// never a default).
+func TestStarterCacheWriteMatchesEmbeddedDefault(t *testing.T) {
 	var embedded configuration.PlumberConfig
 	if err := yaml.Unmarshal(defaultconfig.Get(), &embedded); err != nil {
 		t.Fatalf("unmarshal embedded default: %v", err)
@@ -24,31 +23,24 @@ func TestStarterCachePoisoningMatchesEmbeddedDefault(t *testing.T) {
 	if embedded.GitHub == nil {
 		t.Fatal("embedded default has no github section")
 	}
-	want := embedded.GitHub.Controls.ReleaseWorkflowsMustNotRestoreUntrustedCache
+	want := embedded.GitHub.Controls.UntrustedTriggersMustNotWriteCache
 	if want == nil {
-		t.Fatal("embedded default has no cache-poisoning control")
+		t.Fatal("embedded default has no cache write control")
 	}
 	st := &initWizardState{
 		Providers:          []string{"github"},
 		Categories:         []string{catComposition},
 		CompositionChoices: []string{compCachePoisoning},
 	}
-	got := st.toPlumberConfig().GitHub.Controls.ReleaseWorkflowsMustNotRestoreUntrustedCache
+	got := st.toPlumberConfig().GitHub.Controls.UntrustedTriggersMustNotWriteCache
 	if got == nil {
-		t.Fatal("wizard did not emit the cache-poisoning control")
+		t.Fatal("wizard did not emit the cache write control")
 	}
-	for _, c := range []struct {
-		name      string
-		want, got any
-	}{
-		{"publishActions", want.PublishActions, got.PublishActions},
-		{"cacheActions", want.CacheActions, got.CacheActions},
-		{"publishScriptPatterns", want.PublishScriptPatterns, got.PublishScriptPatterns},
-		{"publishScriptExcludePatterns", want.PublishScriptExcludePatterns, got.PublishScriptExcludePatterns},
-	} {
-		if !reflect.DeepEqual(c.want, c.got) {
-			t.Errorf("%s drift:\n  embedded (.plumber.yaml): %#v\n  wizard   (init.go):       %#v", c.name, c.want, c.got)
-		}
+	if !got.IsEnabled() || !want.IsEnabled() {
+		t.Errorf("enabled: embedded %v, wizard %v, want both true", want.IsEnabled(), got.IsEnabled())
+	}
+	if len(want.ExemptWorkflows)+len(want.ExemptJobs)+len(got.ExemptWorkflows)+len(got.ExemptJobs) != 0 {
+		t.Errorf("exemptions must ship empty: embedded %+v, wizard %+v", want, got)
 	}
 }
 
@@ -63,18 +55,15 @@ func TestWizardDefaultsSourcedFromEmbeddedDefault(t *testing.T) {
 	// fail here rather than silently degrade the wizard (e.g. an enabled control
 	// with an empty pattern list that matches nothing).
 	lists := map[string][]string{
-		"defaultTrustedURLs":                            defaultTrustedURLs(),
-		"defaultTrustedGithubActions":                   defaultTrustedGithubActions(),
-		"defaultSecurityJobPatterns":                    defaultSecurityJobPatterns(),
-		"defaultGitHubSecurityJobPatterns":              defaultGitHubSecurityJobPatterns(),
-		"defaultDangerousVariables":                     defaultDangerousVariables(),
-		"defaultJobOverrideVariables":                   defaultJobOverrideVariables(),
-		"defaultForbiddenVersions":                      defaultForbiddenVersions(),
-		"defaultGitHubDebugTraceVariables":              defaultGitHubDebugTraceVariables(),
-		"defaultGitHubTrustedActionOwners":              defaultGitHubTrustedActionOwners(),
-		"defaultCachePoisoningPublishActions":           defaultCachePoisoningPublishActions(),
-		"defaultCachePoisoningPublishScriptPatterns":    defaultCachePoisoningPublishScriptPatterns(),
-		"defaultCachePoisoningPublishScriptExcludePats": defaultCachePoisoningPublishScriptExcludePatterns(),
+		"defaultTrustedURLs":               defaultTrustedURLs(),
+		"defaultTrustedGithubActions":      defaultTrustedGithubActions(),
+		"defaultSecurityJobPatterns":       defaultSecurityJobPatterns(),
+		"defaultGitHubSecurityJobPatterns": defaultGitHubSecurityJobPatterns(),
+		"defaultDangerousVariables":        defaultDangerousVariables(),
+		"defaultJobOverrideVariables":      defaultJobOverrideVariables(),
+		"defaultForbiddenVersions":         defaultForbiddenVersions(),
+		"defaultGitHubDebugTraceVariables": defaultGitHubDebugTraceVariables(),
+		"defaultGitHubTrustedActionOwners": defaultGitHubTrustedActionOwners(),
 	}
 	for name, got := range lists {
 		if len(got) == 0 {
@@ -90,8 +79,18 @@ func TestWizardDefaultsSourcedFromEmbeddedDefault(t *testing.T) {
 			t.Errorf("%s() is empty — its block is missing from the embedded default", name)
 		}
 	}
-	if len(defaultCachePoisoningCacheActions()) == 0 {
-		t.Error("defaultCachePoisoningCacheActions() is empty — its block is missing from the embedded default")
+	// The authorized-sources toggles all ship true; a helper that drifts
+	// from the embedded default (or reads the wrong field) fails here.
+	toggles := map[string]bool{
+		"defaultTrustSameGroupComponents":      defaultTrustSameGroupComponents(),
+		"defaultTrustSameInstanceComponents":   defaultTrustSameInstanceComponents(),
+		"defaultTrustGitlabOfficialComponents": defaultTrustGitlabOfficialComponents(),
+		"defaultTrustSameGroupFunctions":       defaultTrustSameGroupFunctions(),
+	}
+	for name, got := range toggles {
+		if !got {
+			t.Errorf("%s() = false, want the shipped default true", name)
+		}
 	}
 	if defaultTrustedActionsMinimumStars() <= 0 {
 		t.Errorf("defaultTrustedActionsMinimumStars() = %d, want > 0", defaultTrustedActionsMinimumStars())
@@ -208,10 +207,16 @@ func starterWizardConfig() *configuration.PlumberConfig {
 		TrustedURLsText:                 strings.Join(defaultTrustedURLs(), "\n"),
 		AuthorizedActionsUsePlumberList: true,
 		CompositionChoices: []string{
-			compHardcoded, compUpToDate, compForbidden, compRefCollision, compSecurity, compScripts, compJobVars, compDinD,
-			compActionPin, compAuthorizedActions, compDangerousTriggers, compPRTargetHead, compCheckoutPersist, compDeclarePermissions, compReusableSecrets, compOverprovSecrets, compTemplateInjection,
-			compEnvInjection, compWriteAllPerms, compRefConfusion, compArchivedActions, compKnownCVEs, compImpostorCommit, compMutableRemoteExec, compCachePoisoning, compDebugTraceGitHub,
+			compHardcoded, compUpToDate, compForbidden, compRefCollision, compAuthorizedComponents, compAuthorizedFunctions, compSecurity, compScripts, compJobVars, compDinD, compPackageManagers,
+			compActionPin, compAuthorizedActions, compDangerousTriggers, compPRTargetHead, compCheckoutPersist, compDeclarePermissions, compWorkflowValid, compReusableSecrets, compOverprovSecrets, compTemplateInjection,
+			compEnvInjection, compWriteAllPerms, compRefConfusion, compArchivedActions, compKnownCVEs, compImpostorCommit, compLockfileListing, compMutableRemoteExec, compCachePoisoning, compDebugTraceGitHub,
 		},
+		TrustSameGroupComponentsEnabled:        true,
+		TrustSameInstanceComponentsEnabled:     true,
+		TrustGitlabOfficialComponentsEnabled:   true,
+		TrustedComponentsMultiline:             strings.Join(defaultTrustedComponents(), "\n"),
+		TrustSameGroupFunctionsEnabled:         true,
+		TrustedFunctionsMultiline:              strings.Join(defaultTrustedFunctions(), "\n"),
 		ActionPinTrustedOwnersMultiline:        strings.Join(defaultGitHubTrustedActionOwners(), "\n"),
 		SecurityJobPatternsGitHubMultiline:     strings.Join(defaultGitHubSecurityJobPatterns(), "\n"),
 		ForbiddenVersionsMultiline:             strings.Join(defaultForbiddenVersions(), "\n"),
@@ -261,6 +266,54 @@ func TestStarterGitHubControlsMatchEmbeddedDefault(t *testing.T) {
 	for k := range wantKeys {
 		if !gotKeys[k] {
 			t.Errorf("config init starter omits github control %q that ships enabled in the embedded default", k)
+		}
+	}
+}
+
+// enabledGitLabControlKeys parses a .plumber.yaml document and returns the
+// set of gitlab.controls.<name> keys whose block has enabled: true.
+func enabledGitLabControlKeys(t *testing.T, doc []byte) map[string]bool {
+	t.Helper()
+	var root map[string]interface{}
+	if err := yaml.Unmarshal(doc, &root); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	out := map[string]bool{}
+	gl, _ := root["gitlab"].(map[interface{}]interface{})
+	if gl == nil {
+		return out
+	}
+	controls, _ := gl["controls"].(map[interface{}]interface{})
+	for name, block := range controls {
+		m, ok := block.(map[interface{}]interface{})
+		if !ok {
+			continue
+		}
+		if enabled, _ := m["enabled"].(bool); enabled {
+			out[name.(string)] = true
+		}
+	}
+	return out
+}
+
+// Every GitLab control enabled in the embedded default must also be emitted
+// (and enabled) when the wizard defaults are accepted. This is the GitLab-side
+// twin of TestStarterGitHubControlsMatchEmbeddedDefault — the durable
+// regression guard against `config init` drifting behind the shipped control
+// set again.
+func TestStarterGitLabControlsMatchEmbeddedDefault(t *testing.T) {
+	wantKeys := enabledGitLabControlKeys(t, defaultconfig.Get())
+	if len(wantKeys) == 0 {
+		t.Fatal("embedded default exposed no enabled gitlab controls; test wiring is wrong")
+	}
+	starterBytes, err := yaml.Marshal(starterWizardConfig())
+	if err != nil {
+		t.Fatalf("marshal starter: %v", err)
+	}
+	gotKeys := enabledGitLabControlKeys(t, starterBytes)
+	for k := range wantKeys {
+		if !gotKeys[k] {
+			t.Errorf("config init starter omits gitlab control %q that ships enabled in the embedded default", k)
 		}
 	}
 }
@@ -316,6 +369,35 @@ func TestToPlumberConfigRequiredInclusions(t *testing.T) {
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Ruling R6 of the 2026-09-22 issues-page review: the default branch is a
+// forbidden include version unless the operator says otherwise. The wizard
+// is the third config-emitting surface (beside the shipped .plumber.yaml
+// and the schema default), so an operator who presses Enter through it
+// must get the same reading as one who copies the shipped config. The
+// constant is the wizard's Enter-through answer: it seeds the state and is
+// the Confirm's Default, so the two can never disagree.
+func TestToPlumberConfigDefaultBranchIsForbiddenOnTheEnterThroughPath(t *testing.T) {
+	if !initDefaultBranchIsForbiddenVersion {
+		t.Fatal("the wizard's Enter-through answer is false; ruling R6 makes the default branch forbidden by default")
+	}
+	st := &initWizardState{
+		Providers:                       []string{"gitlab"},
+		Categories:                      []string{catComposition},
+		CompositionChoices:              []string{compForbidden},
+		DefaultBranchIsForbiddenVersion: initDefaultBranchIsForbiddenVersion,
+	}
+	c := st.toPlumberConfig().GitLab.Controls.IncludesMustNotUseForbiddenVersions
+	if c == nil {
+		t.Fatal("the wizard emitted no includesMustNotUseForbiddenVersions block")
+	}
+	if c.DefaultBranchIsForbiddenVersion == nil || !*c.DefaultBranchIsForbiddenVersion {
+		t.Errorf("generated defaultBranchIsForbiddenVersion = %v, want true", c.DefaultBranchIsForbiddenVersion)
+	}
+	if !c.IsDefaultBranchForbidden() {
+		t.Error("the generated config does not treat the default branch as a forbidden version")
 	}
 }
 
@@ -559,6 +641,41 @@ func TestStarterPlumberConfigGitHubMatchesCuratedDefaults(t *testing.T) {
 	}
 }
 
+// TestInitWizardMiseBlock locks the compPackageManagers -> top-level mise
+// mapping in toPlumberConfig. The GitLab/GitHub parity tests only read
+// provider controls, so without this a dropped mise block would turn
+// mise-en-place off for every config init user while the
+// suite stayed green.
+func TestInitWizardMiseBlock(t *testing.T) {
+	t.Run("the starter config writes an enabled mise block with the lockfile and versions checks", func(t *testing.T) {
+		cfg := starterWizardConfig()
+		if !cfg.Mise.IsEnabled() || !cfg.Mise.LockfileCheckEnabled() || !cfg.Mise.VersionsCheckEnabled() {
+			t.Fatalf("mise = %+v, want enabled with the lockfile and versions checks on", cfg.Mise)
+		}
+		out, err := yaml.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var written configuration.PlumberConfig
+		if err := yaml.Unmarshal(out, &written); err != nil {
+			t.Fatalf("reload written config: %v", err)
+		}
+		if !written.Mise.IsEnabled() || !written.Mise.LockfileCheckEnabled() || !written.Mise.VersionsCheckEnabled() {
+			t.Fatalf("written config lost the mise block:\n%s", out)
+		}
+	})
+	t.Run("not selecting package managers leaves mise out", func(t *testing.T) {
+		st := &initWizardState{
+			Providers:          []string{"github"},
+			Categories:         []string{catComposition},
+			CompositionChoices: []string{compArchivedActions},
+		}
+		if cfg := st.toPlumberConfig(); cfg.Mise != nil {
+			t.Fatalf("mise = %+v, want nil", cfg.Mise)
+		}
+	})
+}
+
 // TestInitWizardEnablesImpostorCommit locks the compImpostorCommit ->
 // ActionRefsMustExistUpstream mapping in toPlumberConfig: selecting the
 // composition option must enable the control, and a run that does not
@@ -582,6 +699,27 @@ func TestInitWizardEnablesImpostorCommit(t *testing.T) {
 	}
 	if c := off.toPlumberConfig().GitHub.Controls.ActionRefsMustExistUpstream; c != nil {
 		t.Fatal("not selecting compImpostorCommit must leave ActionRefsMustExistUpstream unset")
+	}
+}
+
+// TestInitWizardEnablesLockfileListing locks the compLockfileListing ->
+// WorkflowLockfileMustListReferences mapping in toPlumberConfig (#707).
+func TestInitWizardEnablesLockfileListing(t *testing.T) {
+	on := &initWizardState{
+		Providers:          []string{"github"},
+		Categories:         []string{catComposition},
+		CompositionChoices: []string{compLockfileListing},
+	}
+	if c := on.toPlumberConfig().GitHub.Controls.WorkflowLockfileMustListReferences; c == nil || c.Enabled == nil || !*c.Enabled {
+		t.Fatal("selecting compLockfileListing must enable WorkflowLockfileMustListReferences")
+	}
+	off := &initWizardState{
+		Providers:          []string{"github"},
+		Categories:         []string{catComposition},
+		CompositionChoices: []string{compArchivedActions},
+	}
+	if c := off.toPlumberConfig().GitHub.Controls.WorkflowLockfileMustListReferences; c != nil {
+		t.Fatal("not selecting compLockfileListing must leave WorkflowLockfileMustListReferences unset")
 	}
 }
 

@@ -3,6 +3,8 @@ package control
 import (
 	"sort"
 	"strings"
+
+	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 )
 
 // Per-control evaluation statuses. `passed` and `failed` mean the control
@@ -39,6 +41,19 @@ func degradedReasonIsVariables(reason string) bool {
 // than every CI-file control (task.go builds the string from the prefix).
 func degradedReasonIsSecurityPolicy(reason string) bool {
 	return strings.HasPrefix(reason, degradedReasonSecurityPolicyPrefix)
+}
+
+// degradedReasonIsTagProtection classifies a DegradedReasons entry as the
+// tag protection fetch failure, so it taints only tagMustBeProtected.
+func degradedReasonIsTagProtection(reason string) bool {
+	return strings.HasPrefix(reason, degradedReasonTagProtectionPrefix)
+}
+
+// degradedReasonIsMembers classifies a DegradedReasons entry as the project
+// members fetch failure, so it taints only ISSUE-507 (through its
+// MembersData.Known check) rather than every CI-file control.
+func degradedReasonIsMembers(reason string) bool {
+	return strings.HasPrefix(reason, degradedReasonMembersPrefix)
 }
 
 // StatusFor derives a control's evaluation status for a run.
@@ -173,6 +188,18 @@ func StatusFor(e ControlEntry, result *AnalysisResult, findingCount int) string 
 		}
 		return StatusPassed
 	}
+	if e.ControlName == "numberOfProjectMembersMustRespectQuota" {
+		// A settings control on the member listing, not the CI file, so the
+		// CiMissing / CiValid check below does not apply. The counts are
+		// authoritative only when the collection ran and the listing was read
+		// (MembersData set, Known=true). nil (never ran) or Known=false (a
+		// 403/404, the page cap, a degraded snapshot lane) means the control
+		// never truly evaluated: an empty findings list must not read as a pass.
+		if result.MembersData == nil || !result.MembersData.Known {
+			return StatusError
+		}
+		return StatusPassed
+	}
 	if e.ControlName == "projectMustHaveSecurityPolicySource" {
 		// Reached only with zero findings (a finding returned Failed above). The
 		// linkage is read over its own API surface; when it could not be read
@@ -183,15 +210,86 @@ func StatusFor(e ControlEntry, result *AnalysisResult, findingCount int) string 
 		}
 		return StatusError
 	}
+	if e.ControlName == controlTagMustBeProtected {
+		// Reached only with zero findings. Like the branch control it reads
+		// the provider's API, not the CI file, so CiMissing / CiValid do not
+		// apply. A failed fetch, or rules and tags this token could not read
+		// (Known false), or no collection at all (platform mode on GitLab)
+		// means the control never truly evaluated.
+		for _, r := range result.DegradedReasons {
+			if degradedReasonIsTagProtection(r) {
+				return StatusError
+			}
+		}
+		if tp := result.evaluatedPipeline().TagProtectionOrNil(); tp == nil || !tp.Known {
+			return StatusError
+		}
+		return StatusPassed
+	}
 	if result.CiMissing || !result.CiValid {
 		return StatusError
 	}
 	for _, r := range result.DegradedReasons {
-		if !degradedReasonIsBranchProtection(r) && !degradedReasonIsVariables(r) && !degradedReasonIsSecurityPolicy(r) {
+		if degradedReasonIsNestedActions(r) {
+			if nestedActionControls[e.ControlName] {
+				return StatusError
+			}
+			continue
+		}
+		if !degradedReasonIsBranchProtection(r) && !degradedReasonIsVariables(r) && !degradedReasonIsSecurityPolicy(r) && !degradedReasonIsTagProtection(r) && !degradedReasonIsMembers(r) && !degradedReasonIsPolicyFailure(r) {
 			return StatusError
 		}
 	}
 	return StatusPassed
+}
+
+// nestedActionControls are the controls whose rules read the jobs' uses
+// entries: the ones a nested resolution stopped at its budget leaves
+// incomplete (spec 2026-10-16 R3, degraded for the action controls).
+var nestedActionControls = map[string]bool{
+	"actionsMustBePinnedByCommitSha":               true,
+	"githubActionMustComeFromAuthorizedSources":    true,
+	"actionsMustNotBeArchived":                     true,
+	"actionsMustNotCarryKnownCVEs":                 true,
+	"actionRefsMustExistUpstream":                  true,
+	"actionPinCommentsMustMatchSha":                true,
+	"actionPinsMustNotBeStale":                     true,
+	"externalRefsMustNotCollide":                   true,
+	"actionsMustNotDuplicateRunnerBuiltins":        true,
+	"actionsMustNotExecuteMutableRemoteCode":       true,
+	"workflowLockfileMustListReferences":           true,
+	"checkoutMustNotPersistCredentials":            true,
+	"pullRequestTargetMustNotCheckoutHead":         true,
+	"publishWorkflowsMustUseOidcTrustedPublishing": true,
+	"workflowMustIncludeRequiredActions":           true,
+	"releaseWorkflowsMustSignArtefacts":            true,
+	"repositoriesMustRunSAST":                      true,
+	"githubAppTokensMustBeRevokedOnExit":           true,
+	"workflowMustNotUseKnownMisfeatures":           true,
+	"workflowMustNotUseDangerousTriggers":          true,
+}
+
+// EvaluatedControlCount counts the entries whose StatusFor is passed or
+// failed: a run or a policy that evaluated nothing real has no basis for a
+// score, and skipped, lane-missing and not_evaluable controls (including the
+// config_required case, #459) are exactly the statuses that mean "nothing
+// real happened here" (platform decision row 45). Findings not attributed to
+// any entry's control name are read as zero for that entry, matching every
+// other StatusFor caller in this package.
+func EvaluatedControlCount(entries []ControlEntry, result *AnalysisResult) int {
+	var findings []opaengine.Finding
+	if result != nil {
+		findings = result.Findings
+	}
+	findingsByControl := FindingsByControl(findings)
+	n := 0
+	for _, e := range entries {
+		switch StatusFor(e, result, len(findingsByControl[e.ControlName])) {
+		case StatusPassed, StatusFailed:
+			n++
+		}
+	}
+	return n
 }
 
 // CodesForControl returns every ISSUE code registered to a control name,

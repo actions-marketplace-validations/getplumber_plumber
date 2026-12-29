@@ -1,3 +1,1198 @@
+## [0.7.40](https://github.com/getplumber/plumber/compare/v0.7.39...v0.7.40) (2026-12-22)
+
+
+### 🐛 Bug Fixes
+
+* **github:** follow a checkout ref through step and job outputs ([#755](https://github.com/getplumber/plumber/issues/755)) ([160897a](https://github.com/getplumber/plumber/commit/160897ad365b6aeb813af909fc838d6128de5c63))
+
+## [0.7.39](https://github.com/getplumber/plumber/compare/v0.7.38...v0.7.39) (2026-12-18)
+
+
+### 🐛 Bug Fixes
+
+* **github:** the eight High fixes from the 17/12 outreach list ([#742](https://github.com/getplumber/plumber/issues/742)) ([48d7d58](https://github.com/getplumber/plumber/commit/48d7d58ccbbfbcf49badd7c30a2be96c9f9738a0)), closes [#390](https://github.com/getplumber/plumber/issues/390) [#624](https://github.com/getplumber/plumber/issues/624) [#640](https://github.com/getplumber/plumber/issues/640) [#658](https://github.com/getplumber/plumber/issues/658) [#699](https://github.com/getplumber/plumber/issues/699) [#700](https://github.com/getplumber/plumber/issues/700) [#701](https://github.com/getplumber/plumber/issues/701) [#707](https://github.com/getplumber/plumber/issues/707) [#390](https://github.com/getplumber/plumber/issues/390) [#624](https://github.com/getplumber/plumber/issues/624) [#640](https://github.com/getplumber/plumber/issues/640) [#658](https://github.com/getplumber/plumber/issues/658) [#699](https://github.com/getplumber/plumber/issues/699) [#700](https://github.com/getplumber/plumber/issues/700) [#701](https://github.com/getplumber/plumber/issues/701) [#707](https://github.com/getplumber/plumber/issues/707)
+
+## [0.7.38](https://github.com/getplumber/plumber/compare/v0.7.37...v0.7.38) (2026-12-15)
+
+
+### 🔧 Chores
+
+* **deps:** golang.org/x/net 0.64.0 for the IDNA advisory GO-2026-7051 ([#717](https://github.com/getplumber/plumber/issues/717)) ([95baa8b](https://github.com/getplumber/plumber/commit/95baa8b755da7f090b03b81728c30ec0a4b401db))
+
+
+### ✅ Tests
+
+* **policies:** a security job stopped through its template raises ISSUE-410 ([#710](https://github.com/getplumber/plumber/issues/710)) ([abef1bf](https://github.com/getplumber/plumber/commit/abef1bfd44ed6357548c0b15123eedffc62f0fee))
+
+## [0.7.37](https://github.com/getplumber/plumber/compare/v0.7.36...v0.7.37) (2026-12-10)
+
+
+### 🐛 Bug Fixes
+
+* **gitlab:** hidden template jobs are no longer analyzed as jobs ([#706](https://github.com/getplumber/plumber/issues/706)) ([8d00a39](https://github.com/getplumber/plumber/commit/8d00a3975cc5b9c56a3bdae2e51ab45153387001))
+
+## [0.7.36](https://github.com/getplumber/plumber/compare/v0.7.35...v0.7.36) (2026-12-10)
+
+
+### 🔧 Chores
+
+* **deps:** bump the go-dependencies group across 1 directory with 11 updates ([#684](https://github.com/getplumber/plumber/issues/684)) ([455e1f9](https://github.com/getplumber/plumber/commit/455e1f9a600417e555f50ae82469be97903e165b))
+
+## [0.7.35](https://github.com/getplumber/plumber/compare/v0.7.34...v0.7.35) (2026-12-10)
+
+
+### ✨ Features
+
+* **output:** add JUnit XML output for GitLab test reports ([#661](https://github.com/getplumber/plumber/issues/661)) ([b0cc7c6](https://github.com/getplumber/plumber/commit/b0cc7c69470b1df869543c8dd14dd4c8f728f25e)), closes [#127](https://github.com/getplumber/plumber/issues/127)
+
+## [0.7.34](https://github.com/getplumber/plumber/compare/v0.7.33...v0.7.34) (2026-12-10)
+
+
+### ✨ Features
+
+* **capability:** provider recognizer fields, secrets_access built-in and runner labels as written ([#687](https://github.com/getplumber/plumber/issues/687)) ([28ca1b5](https://github.com/getplumber/plumber/commit/28ca1b50e1f9bc846fbb46a6c46536a0e38cc34c)), closes [#680](https://github.com/getplumber/plumber/issues/680) [#688](https://github.com/getplumber/plumber/issues/688) [#680](https://github.com/getplumber/plumber/issues/680) [#680](https://github.com/getplumber/plumber/issues/680)
+
+
+### 👷 CI/CD
+
+* check mise against GitHub and fail when Scorecard rejects results ([#704](https://github.com/getplumber/plumber/issues/704)) ([154e92b](https://github.com/getplumber/plumber/commit/154e92bc585189168660bb299facca7ccd189c6b))
+
+## [0.7.33](https://github.com/getplumber/plumber/compare/v0.7.32...v0.7.33) (2026-12-10)
+
+
+### 🔧 Chores
+
+* **ci:** bump the github-actions group across 1 directory with 9 updates ([#693](https://github.com/getplumber/plumber/issues/693)) ([fbf26cf](https://github.com/getplumber/plumber/commit/fbf26cf2058ee300ecdfd51a29ffea917088bea9))
+
+## [0.7.32](https://github.com/getplumber/plumber/compare/v0.7.31...v0.7.32) (2026-12-10)
+
+
+### 🐛 Bug Fixes
+
+* **policies:** match GitHub action owner/repo case-insensitively ([#635](https://github.com/getplumber/plumber/issues/635)) ([49c6800](https://github.com/getplumber/plumber/commit/49c6800f23c53d7473398dbd3675fbd747f37d0b))
+
+## [0.7.31](https://github.com/getplumber/plumber/compare/v0.7.30...v0.7.31) (2026-12-09)
+
+
+### ✨ Features
+
+* **github:** lower pull_request_target findings when an Actions policy blocks the trigger ([#683](https://github.com/getplumber/plumber/issues/683)) ([8e7da00](https://github.com/getplumber/plumber/commit/8e7da003e5b903ab2035ef473378f6c1b96c2488)), closes [#558](https://github.com/getplumber/plumber/issues/558)
+
+
+### 🐛 Bug Fixes
+
+* **control:** a finding from an unauthorized source stays High however its reference is pinned ([#650](https://github.com/getplumber/plumber/issues/650)) ([461d4b5](https://github.com/getplumber/plumber/commit/461d4b56afc442f775d3144b914b0764171f55f0)), closes [#627](https://github.com/getplumber/plumber/issues/627)
+* **control:** point the ISSUE-510 GitHub remediation to Settings > Rulesets ([#690](https://github.com/getplumber/plumber/issues/690)) ([ffec7a0](https://github.com/getplumber/plumber/commit/ffec7a0e12e9b4a17e01ff1e79552edaf1583f6f)), closes [#689](https://github.com/getplumber/plumber/issues/689)
+
+## [0.7.30](https://github.com/getplumber/plumber/compare/v0.7.29...v0.7.30) (2026-12-09)
+
+
+### 🐛 Bug Fixes
+
+* **analysis:** keep 64-char SHA-256 commit IDs in headCommitSha ([#691](https://github.com/getplumber/plumber/issues/691)) ([f5c5d7e](https://github.com/getplumber/plumber/commit/f5c5d7ed9f242214bca658db79ec9c06c59591a0)), closes [#672](https://github.com/getplumber/plumber/issues/672)
+
+
+### 📚 Documentation
+
+* **readme:** add bat, Espressif, PlantUML and codecentric to the adopters row ([#696](https://github.com/getplumber/plumber/issues/696)) ([1f2994f](https://github.com/getplumber/plumber/commit/1f2994f8fac406e102eb1ed6183a3dd4d4aedae8)), closes [sharkdp/bat#3882](https://github.com/sharkdp/bat/issues/3882) [espressif/arduino-esp32#13115](https://github.com/espressif/arduino-esp32/issues/13115) [plantuml/plantuml#3057](https://github.com/plantuml/plantuml/issues/3057) [codecentric/spring-boot-admin#5945](https://github.com/codecentric/spring-boot-admin/issues/5945)
+
+## [0.7.29](https://github.com/getplumber/plumber/compare/v0.7.28...v0.7.29) (2026-12-07)
+
+
+### ✨ Features
+
+* **platform:** tagMustBeProtected reads the tag_protection snapshot lane in platform mode ([#692](https://github.com/getplumber/plumber/issues/692)) ([75716ee](https://github.com/getplumber/plumber/commit/75716ee199c854a957481107436ee9f1d20bf952))
+
+## [0.7.28](https://github.com/getplumber/plumber/compare/v0.7.27...v0.7.28) (2026-12-04)
+
+
+### 🐛 Bug Fixes
+
+* **control:** ship mise-en-place disabled in the default config ([#685](https://github.com/getplumber/plumber/issues/685)) ([2a86723](https://github.com/getplumber/plumber/commit/2a86723d4e314888a2f5afb01426baae4066e1c3)), closes [#254](https://github.com/getplumber/plumber/issues/254)
+
+## [0.7.27](https://github.com/getplumber/plumber/compare/v0.7.26...v0.7.27) (2026-12-03)
+
+
+### ✨ Features
+
+* **control:** mise-en-place control: lockfile, versions, sources and tasks checks, local and remote (ISSUE-1001 to ISSUE-1019) ([#665](https://github.com/getplumber/plumber/issues/665)) ([4070b97](https://github.com/getplumber/plumber/commit/4070b97b4d8db9998e3fcf2696443456ca7d34c4)), closes [#254](https://github.com/getplumber/plumber/issues/254) [#678](https://github.com/getplumber/plumber/issues/678) [#668](https://github.com/getplumber/plumber/issues/668)
+
+## [0.7.26](https://github.com/getplumber/plumber/compare/v0.7.25...v0.7.26) (2026-12-03)
+
+
+### ✨ Features
+
+* **control:** pipelines-must-succeed and all-threads-resolved merge gates on the merge settings control ([#677](https://github.com/getplumber/plumber/issues/677)) ([daa20a9](https://github.com/getplumber/plumber/commit/daa20a9c19b04c6a637943b9fe20f0a8d8dd9a54))
+
+## [0.7.25](https://github.com/getplumber/plumber/compare/v0.7.24...v0.7.25) (2026-12-03)
+
+
+### ✨ Features
+
+* **control:** project member quota control (ISSUE-507) ([#504](https://github.com/getplumber/plumber/issues/504)) ([a031f89](https://github.com/getplumber/plumber/commit/a031f898135c7da110529abef394b6460d490d53))
+
+
+### 📚 Documentation
+
+* **readme:** open-source scanner description, Agent line and the scanner vs agent table ([#674](https://github.com/getplumber/plumber/issues/674)) ([95b78ab](https://github.com/getplumber/plumber/commit/95b78ab1e3b05f6b51fb8427c6f18411ea7e7947))
+
+## [0.7.24](https://github.com/getplumber/plumber/compare/v0.7.23...v0.7.24) (2026-11-30)
+
+
+### ✨ Features
+
+* **control:** tag patterns must be protected (tagMustBeProtected, ISSUE-510) ([#581](https://github.com/getplumber/plumber/issues/581)) ([e2b13ab](https://github.com/getplumber/plumber/commit/e2b13ab7ce2014744ac381752c661f7309d30707)), closes [#398](https://github.com/getplumber/plumber/issues/398)
+* **github:** send fewer GitHub requests and read GitHub through GraphQL ([#649](https://github.com/getplumber/plumber/issues/649)) ([53c5406](https://github.com/getplumber/plumber/commit/53c540633738463f41437ef117752243861fd79e)), closes [#618](https://github.com/getplumber/plumber/issues/618) [#637](https://github.com/getplumber/plumber/issues/637) [#618](https://github.com/getplumber/plumber/issues/618)
+
+
+### 🐛 Bug Fixes
+
+* **github:** match trusted owner lists without regard to case ([#629](https://github.com/getplumber/plumber/issues/629)) ([4160592](https://github.com/getplumber/plumber/commit/41605927d9b0529683acf995206816f518e32113)), closes [#623](https://github.com/getplumber/plumber/issues/623)
+
+
+### 🔧 Chores
+
+* code owners only on the action lockfile, owned by the cli team ([#656](https://github.com/getplumber/plumber/issues/656)) ([80c4d31](https://github.com/getplumber/plumber/commit/80c4d31e3c88c2abaea35b02d3fd6e984d24d3f9))
+
+
+### 📚 Documentation
+
+* explain the release process ([#601](https://github.com/getplumber/plumber/issues/601)) ([67557b9](https://github.com/getplumber/plumber/commit/67557b9eb0bb1410230b76ddc99be7f9aafd7279))
+* **readme:** add InvokeAI and Clash Nyanpasu to the adopters row ([#613](https://github.com/getplumber/plumber/issues/613)) ([798fd9f](https://github.com/getplumber/plumber/commit/798fd9f14d3daf22bb8ac8f3f2ea4f5c1cb5172a)), closes [invoke-ai/InvokeAI#9944](https://github.com/invoke-ai/InvokeAI/issues/9944) [#10109](https://github.com/getplumber/plumber/issues/10109) [libnyanpasu/clash-nyanpasu#6286](https://github.com/libnyanpasu/clash-nyanpasu/issues/6286) [#6323](https://github.com/getplumber/plumber/issues/6323) [#6324](https://github.com/getplumber/plumber/issues/6324)
+
+
+### 👷 CI/CD
+
+* keep the corpus under -race, lint through golangci-lint-action, harden the scan gate ([f7960e6](https://github.com/getplumber/plumber/commit/f7960e6f75be9cbe64c209ceb7dda6a1e9e17757))
+* run the corpus without the race detector, cache golangci-lint, scan the image only when it changed ([d69f9ac](https://github.com/getplumber/plumber/commit/d69f9ac84006bf71621a53f76d21c9ecd03c11c6))
+* trust golangci-lint-action in the Plumber action allowlist ([3d71094](https://github.com/getplumber/plumber/commit/3d71094fdf5a962c34b8c46cdeffc2d6bf169d59))
+
+## [0.7.23](https://github.com/getplumber/plumber/compare/v0.7.22...v0.7.23) (2026-11-07)
+
+
+### ✨ Features
+
+* **platform:** the banner names the snapshot lanes carried from an earlier pass ([fa02563](https://github.com/getplumber/plumber/commit/fa02563f58ff31ea559f99ad49f8930378a96cf3))
+
+
+### ✅ Tests
+
+* **platform:** the carried-lanes order test feeds the lanes out of order ([a521840](https://github.com/getplumber/plumber/commit/a52184025e04bca12aea7fb1c1d3987c2617b68d))
+* **platform:** the carried-lanes test puts the oldest pass on the last lane ([ae251b7](https://github.com/getplumber/plumber/commit/ae251b7060d63418fce4a54efb7726e4ef8455c1))
+
+## [0.7.22](https://github.com/getplumber/plumber/compare/v0.7.21...v0.7.22) (2026-11-06)
+
+
+### 🐛 Bug Fixes
+
+* **platform:** a merge request from a fork reports its configuration unavailable instead of invalid ([8a10aea](https://github.com/getplumber/plumber/commit/8a10aea0e850a2ec94a34e328b7965bb976ca360))
+
+
+### 📚 Documentation
+
+* **readme:** drop the signing subsection and the scoring sentence ([01466e1](https://github.com/getplumber/plumber/commit/01466e1fa3abdd5017e36d0bb24ad3958b6b13ca))
+
+
+### ✅ Tests
+
+* **cmd:** the fork reason joins the resolution through one tested function ([17aa1b4](https://github.com/getplumber/plumber/commit/17aa1b443095b14378d8847d50772ad4faec01fa))
+
+## [0.7.21](https://github.com/getplumber/plumber/compare/v0.7.20...v0.7.21) (2026-11-05)
+
+
+### 🐛 Bug Fixes
+
+* **platform:** a merged results pipeline resolves its configuration at the source branch head ([1a8ee58](https://github.com/getplumber/plumber/commit/1a8ee584c05af0010a97ab18c597673dcdd15b1c))
+
+## [0.7.20](https://github.com/getplumber/plumber/compare/v0.7.19...v0.7.20) (2026-11-05)
+
+
+### 🐛 Bug Fixes
+
+* **platform:** an INVALID merge from the resolve endpoint reports the git host's own errors ([3beb903](https://github.com/getplumber/plumber/commit/3beb9034e9138416ea7869c5af62456c29208c01))
+
+## [0.7.19](https://github.com/getplumber/plumber/compare/v0.7.18...v0.7.19) (2026-11-05)
+
+
+### 🐛 Bug Fixes
+
+* **github:** a composite step a literal input turns off is not analyzed ([eab2f54](https://github.com/getplumber/plumber/commit/eab2f54432c15ae36c35888539a6a6b46120f899)), closes [#591](https://github.com/getplumber/plumber/issues/591)
+
+
+### 📚 Documentation
+
+* document the workflow lockfile and give it a code owner entry ([665cfc5](https://github.com/getplumber/plumber/commit/665cfc5a22e4290b6fdc297253b7e5e3c3625cfd))
+
+
+### 👷 CI/CD
+
+* lock workflow actions and verify the lockfile on PRs ([6c31fa3](https://github.com/getplumber/plumber/commit/6c31fa39ab9a2555a5ad5a4b0ec558315fbd7ea1))
+* **score:** publish the Plumber Score with the released action, the source build no longer pushes ([c78b489](https://github.com/getplumber/plumber/commit/c78b4890d7094599c61283d818ab23c76d79cdf2))
+* verify the workflow lockfile with gh-actions-lock v0.3.0 ([e11334e](https://github.com/getplumber/plumber/commit/e11334ec49b7b6ef0f64cd2280bae4b6d85d985e))
+* verify the workflow lockfile with gh-actions-lock v0.4.0 ([247fced](https://github.com/getplumber/plumber/commit/247fced0138c734934d797fd61f42484b4c1f6b6))
+
+## [0.7.18](https://github.com/getplumber/plumber/compare/v0.7.17...v0.7.18) (2026-11-02)
+
+
+### ✨ Features
+
+* **report:** cliVersion, configFileSha256 and the Actions run in the JSON report ([fdd8faf](https://github.com/getplumber/plumber/commit/fdd8faf3f9fae31c09bb4d9708bc40e12f2bc3a7))
+* **score:** a keyless Sigstore signer for the score push on GitHub Actions ([f341aee](https://github.com/getplumber/plumber/commit/f341aeeb428663368ff6db148bfd348571924ed4))
+* **score:** PLUMBER_SCORE_PAYLOAD_OUT writes the exact pushed bytes ([c93d1ce](https://github.com/getplumber/plumber/commit/c93d1ce6cd33c7ab3a49ac2b249d386b3e873d59))
+* **score:** the score push carries the Sigstore bundle, a signing failure only warns ([9d5a738](https://github.com/getplumber/plumber/commit/9d5a738d84ae11803353d32ede929d185cbd133d))
+
+
+### 📚 Documentation
+
+* **score:** the signed score push, the provenance keys and PLUMBER_SCORE_PAYLOAD_OUT ([602acc3](https://github.com/getplumber/plumber/commit/602acc35ca8b2f646e220004f55e147015112273))
+
+## [0.7.17](https://github.com/getplumber/plumber/compare/v0.7.16...v0.7.17) (2026-10-30)
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** the SARIF names a nested finding's container in its message, never in a location outside the checkout ([5b53f2b](https://github.com/getplumber/plumber/commit/5b53f2b22df4c14fdf23cea4e00b3c525548bbc1))
+
+## [0.7.16](https://github.com/getplumber/plumber/compare/v0.7.15...v0.7.16) (2026-10-28)
+
+
+### ✨ Features
+
+* **cmd:** the platform push carries the GitHub bill of materials ([a2bcd78](https://github.com/getplumber/plumber/commit/a2bcd7899e180000b6099578d87bd38a5f518728))
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** no GitHub bill of materials when a workflow file does not parse ([a88ce02](https://github.com/getplumber/plumber/commit/a88ce02911c61d7f3038020febb94bde8ce9e631))
+
+## [0.7.15](https://github.com/getplumber/plumber/compare/v0.7.14...v0.7.15) (2026-10-28)
+
+
+### 🐛 Bug Fixes
+
+* **configuration:** eight GitLab-shaped controls declare GitLab only, their GitHub bench entries go ([5c78ee5](https://github.com/getplumber/plumber/commit/5c78ee57bdf743115e2a9c6f0c64603c8f232159))
+
+## [0.7.14](https://github.com/getplumber/plumber/compare/v0.7.13...v0.7.14) (2026-10-27)
+
+
+### 🐛 Bug Fixes
+
+* **release:** only file a remove/drop first word under Removed ([f16eafd](https://github.com/getplumber/plumber/commit/f16eafd3d8dfdd6a2d79f64008a5b04d0cdbf41f))
+
+
+### 👷 CI/CD
+
+* **release:** GitLab component notes only list what changed in the component ([2ebb420](https://github.com/getplumber/plumber/commit/2ebb4204b56d7d0304040b70ec757dcb72208eed)), closes [#569](https://github.com/getplumber/plumber/issues/569)
+
+## [0.7.13](https://github.com/getplumber/plumber/compare/v0.7.12...v0.7.13) (2026-10-27)
+
+
+### 🐛 Bug Fixes
+
+* **control,github:** judge `uses: docker://` step images like container images ([c4a2e9a](https://github.com/getplumber/plumber/commit/c4a2e9ada476bb2916d95533e7c066c89014cda5)), closes [#571](https://github.com/getplumber/plumber/issues/571)
+* **pbom:** a docker:// step is an image, not an action include ([124fae4](https://github.com/getplumber/plumber/commit/124fae42b3c829c565e7d3f0618308b5fb5dcaa6)), closes [#575](https://github.com/getplumber/plumber/issues/575) [#571](https://github.com/getplumber/plumber/issues/571) [#571](https://github.com/getplumber/plumber/issues/571)
+* **pbom:** list the images of nested docker:// steps ([b7db988](https://github.com/getplumber/plumber/commit/b7db988e6748e5b742efa34cdb80335b157cdb5d)), closes [#575](https://github.com/getplumber/plumber/issues/575) [#571](https://github.com/getplumber/plumber/issues/571)
+
+## [0.7.12](https://github.com/getplumber/plumber/compare/v0.7.11...v0.7.12) (2026-10-26)
+
+
+### 🐛 Bug Fixes
+
+* **github,policies:** point GitHub findings at the line that fired ([ad8f505](https://github.com/getplumber/plumber/commit/ad8f5054d31433c006519fed570365ea4097ab18)), closes [#572](https://github.com/getplumber/plumber/issues/572) [#573](https://github.com/getplumber/plumber/issues/573)
+* **policies:** one line per identity, and the image line for ISSUE-101 ([d872c33](https://github.com/getplumber/plumber/commit/d872c3352d9bd6bb13298ce2b21493dbb619f107)), closes [#572](https://github.com/getplumber/plumber/issues/572) [#572](https://github.com/getplumber/plumber/issues/572)
+
+
+### ✅ Tests
+
+* **github:** a called job's resolved images keep no line ([7c3effa](https://github.com/getplumber/plumber/commit/7c3effa624b2111466d5c39fc2a1a0803d0b35b5)), closes [#572](https://github.com/getplumber/plumber/issues/572)
+* **policies:** pin each line source of ISSUE-209 and ISSUE-309 ([b974fd6](https://github.com/getplumber/plumber/commit/b974fd6d5e58e881dcf3bbaef25c10bbc57fa4c6)), closes [#572](https://github.com/getplumber/plumber/issues/572)
+
+## [0.7.11](https://github.com/getplumber/plumber/compare/v0.7.10...v0.7.11) (2026-10-21)
+
+
+### ✨ Features
+
+* **control,github:** a workflow lockfile pins steps, not reusable workflows ([07984e2](https://github.com/getplumber/plumber/commit/07984e2271c8ec672395338b873b73e8805248a8)), closes [gh-actions-lock#194](https://github.com/getplumber/gh-actions-lock/issues/194) [#542](https://github.com/getplumber/plumber/issues/542)
+* **control,github:** ISSUE-701 accepts a tag backed by an immutable release ([9db85c9](https://github.com/getplumber/plumber/commit/9db85c925c33ee338a7ce0a8d07da4b813fdd88e)), closes [#421](https://github.com/getplumber/plumber/issues/421)
+
+
+### 🔧 Chores
+
+* **ci:** bump the github-actions group with 5 updates ([418f3fd](https://github.com/getplumber/plumber/commit/418f3fd8f6687eed946483e4ca52b39612a3b67b))
+
+
+### 📚 Documentation
+
+* **control:** a lockfile's presence is enough, GitHub enforces its coverage ([7272b17](https://github.com/getplumber/plumber/commit/7272b1702d2fa158fff51e42f917c9f7ac2304c9)), closes [#567](https://github.com/getplumber/plumber/issues/567) [#542](https://github.com/getplumber/plumber/issues/542) [#542](https://github.com/getplumber/plumber/issues/542)
+
+
+### ✅ Tests
+
+* **cmd:** cover sort and dedup of immutable release refs ([a05b314](https://github.com/getplumber/plumber/commit/a05b314eb31c224c9f0bbc9f9ca11916ef299e22))
+
+## [0.7.10](https://github.com/getplumber/plumber/compare/v0.7.9...v0.7.10) (2026-10-21)
+
+
+### 🔧 Chores
+
+* **deps:** bump golang.org/x/term ([2860509](https://github.com/getplumber/plumber/commit/2860509d95daa03af91404c5cbd61a51e638b0af))
+
+## [0.7.9](https://github.com/getplumber/plumber/compare/v0.7.8...v0.7.9) (2026-10-19)
+
+
+### ✨ Features
+
+* **control:** ISSUE-423, flag an invalid GitHub workflow file ([71f5467](https://github.com/getplumber/plumber/commit/71f546738d1ff5c208081ec71f71037f5d87ecef))
+
+
+### 🐛 Bug Fixes
+
+* **control,cmd:** wire workflowsMustBeValid like every live GitHub control ([f82148a](https://github.com/getplumber/plumber/commit/f82148a4ba49bc89b905ccab604c27972fbfd4f6))
+* **control,github:** honest invalid-workflow log, drop the yaml prefix helper ([fe852d9](https://github.com/getplumber/plumber/commit/fe852d9560d4c99cd06fd4743c2b7a06afdba7d3))
+* **control,policies:** never silently drop an invalid workflow file ([ccef650](https://github.com/getplumber/plumber/commit/ccef6505e24cd2a6632b5419a03fd1c160ab6511))
+* **control:** every workflow invalid leaves CI controls not evaluated, not passed ([3f30010](https://github.com/getplumber/plumber/commit/3f300103ea5c4e5b64b833994d48c126e45b4764))
+* **control:** follow the policy's own control tree in platform mode ([73b82e9](https://github.com/getplumber/plumber/commit/73b82e9db2e96974051eae94920102cb1bc20db2))
+* **github:** compare duplicate YAML keys by source text, not YAML 1.1 value ([a8fbd14](https://github.com/getplumber/plumber/commit/a8fbd14acb8c441068eaefe706608c611c15d65d))
+* **github:** duplicate YAML keys compare case-insensitively, as GitHub does ([c5cc37a](https://github.com/getplumber/plumber/commit/c5cc37a7d97424c270353e6eb0931d5d402678a7))
+* **github:** separate an invalid workflow file from a collection failure ([a910afe](https://github.com/getplumber/plumber/commit/a910afeb34ee1b7dcf477e904b8f9937c125f53c))
+
+
+### 📚 Documentation
+
+* **control,github:** scope ISSUE-423 to YAML parse failures, pin out-of-scope files ([9b41d6e](https://github.com/getplumber/plumber/commit/9b41d6e99efddc8b6c3a4077cb38d6aec119521d))
+
+## [0.7.8](https://github.com/getplumber/plumber/compare/v0.7.7...v0.7.8) (2026-10-19)
+
+
+### ✨ Features
+
+* **capability:** in platform mode the served capabilities are the whole list ([5ca84ca](https://github.com/getplumber/plumber/commit/5ca84ca6aa9cf59d9df7e9fde89bde12af1c29ed))
+
+## [0.7.7](https://github.com/getplumber/plumber/compare/v0.7.6...v0.7.7) (2026-10-19)
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** the platform push names the component version of the include that defines the running job ([75f9ed1](https://github.com/getplumber/plumber/commit/75f9ed1ea279a56bab3e02d1a6169e680249af5a)), closes [#562](https://github.com/getplumber/plumber/issues/562)
+
+## [0.7.6](https://github.com/getplumber/plumber/compare/v0.7.5...v0.7.6) (2026-10-19)
+
+
+### 🐛 Bug Fixes
+
+* **github:** read a local action's entrypoint within the repository ([018074a](https://github.com/getplumber/plumber/commit/018074a97187c0d3ccc0edf9a1a0d5519d9c39a0))
+* **github:** resolve only well-formed action references ([b06e171](https://github.com/getplumber/plumber/commit/b06e171a90a5aeee9ebb53957529e51334d685a0))
+* **gitlab:** bound variable and local-include expansion ([13a6f97](https://github.com/getplumber/plumber/commit/13a6f97f673dab607755d4d5584faf3fec011933))
+
+## [0.7.5](https://github.com/getplumber/plumber/compare/v0.7.4...v0.7.5) (2026-10-19)
+
+
+### ✨ Features
+
+* **capability:** the declarations from the context or .plumber.yaml, and the defaults command ([6686e3f](https://github.com/getplumber/plumber/commit/6686e3f091bee2f1972ff4465c868e4d66040edc))
+* **capability:** the first recognizer and the five evidence rules ([31b1782](https://github.com/getplumber/plumber/commit/31b17822b62f5d6ddd9b57f9c5c7217767f1f5a4))
+* **capability:** user-declared capabilities, the built-in list and the glob matcher ([024cce3](https://github.com/getplumber/plumber/commit/024cce3914c34a0cc5a1ba08d210bfba9606d7bc))
+* **ir:** a job carries the keys of its artifacts.reports and the include that defined it ([8482d15](https://github.com/getplumber/plumber/commit/8482d15c54ca683beb05bdec9d8046b10579f3c1))
+* **pbom:** the bill carries the recognized capabilities from the push and the --pbom artifact ([5541574](https://github.com/getplumber/plumber/commit/55415746dc68c5415b5c8d172a0428acc487031b))
+
+## [0.7.4](https://github.com/getplumber/plumber/compare/v0.7.3...v0.7.4) (2026-10-18)
+
+
+### 🔧 Chores
+
+* **deps:** bump the go-dependencies group across 1 directory with 6 updates ([d8b6b08](https://github.com/getplumber/plumber/commit/d8b6b08855c45b5c917afa27d36e18f6d395fa01))
+
+## [0.7.3](https://github.com/getplumber/plumber/compare/v0.7.2...v0.7.3) (2026-10-18)
+
+
+### 🔧 Chores
+
+* **ci:** bump the github-actions group across 1 directory with 14 updates ([c5b9cf0](https://github.com/getplumber/plumber/commit/c5b9cf0c24a1b7389a78d7629c0274a713efc555))
+
+## [0.7.2](https://github.com/getplumber/plumber/compare/v0.7.1...v0.7.2) (2026-10-17)
+
+
+### ✨ Features
+
+* **github:** resolve composite actions and cross-repository reusable workflows into the pipeline with their provenance ([1ba603c](https://github.com/getplumber/plumber/commit/1ba603cdb514e1e535700dea61695261132f4898))
+
+
+### 🐛 Bug Fixes
+
+* **control,identity:** nested findings carry their chain, remediation and identity, the bill names nested includes ([35459d5](https://github.com/getplumber/plumber/commit/35459d5f4f69257c45f189e49c915ae7201abe26)), closes [#533](https://github.com/getplumber/plumber/issues/533)
+
+
+### ✅ Tests
+
+* **github,cmd:** goldens from the nested-actions reproduction, docs and the e2e recipe ([620b4de](https://github.com/getplumber/plumber/commit/620b4de274459229ad4f35041ca8bb48d8241d13)), closes [d/action.yml#L8](https://github.com/d/action.yml/issues/L8)
+
+## [0.7.1](https://github.com/getplumber/plumber/compare/v0.7.0...v0.7.1) (2026-10-17)
+
+
+### ✨ Features
+
+* **github:** who can trigger a job, environments, inert jobs and the real token default ([717c944](https://github.com/getplumber/plumber/commit/717c944c71915c6c0f6ddb57e645e6381a96dc3e))
+* **report:** every claim of a path carries its state, the Radar corpus as the regression gate ([b26a7ae](https://github.com/getplumber/plumber/commit/b26a7ae81d2884db329801c1ab763d7e7794df13))
+* **score:** claim states and a three-valued evaluator for job conditions ([d3cb330](https://github.com/getplumber/plumber/commit/d3cb330d4f280d775a8f9caf524f1476d40b6bdc))
+* **score:** the tier follows what is proven ([968840b](https://github.com/getplumber/plumber/commit/968840bd260f054001ddc9566c61efa93eacfc5c))
+
+## [0.7.0](https://github.com/getplumber/plumber/compare/v0.6.5...v0.7.0) (2026-10-16)
+
+
+### ⚠ BREAKING CHANGES
+
+* **controls:** releaseWorkflowsMustNotRestoreUntrustedCache is renamed
+untrustedTriggersMustNotWriteCache, and publishActions, cacheActions,
+publishScriptPatterns, publishScriptExcludePatterns and allowedJobs are
+removed. The old key is ignored with a warning; plumber config migrate
+renames it. exemptWorkflows and exemptJobs accept the risk of a workflow
+or a job, listed in the output. ISSUE-705 findings re-key (RecipeVersion 7).
+
+### 🐛 Bug Fixes
+
+* **controls:** flag cache write granted to untrusted triggers ([e8f9e5a](https://github.com/getplumber/plumber/commit/e8f9e5a7272285b797638828ddd51d01546ebb96)), closes [#533](https://github.com/getplumber/plumber/issues/533)
+
+
+### ✅ Tests
+
+* **controls:** pin every context a cache-mode expression can read ([8fbab2b](https://github.com/getplumber/plumber/commit/8fbab2bce7690daa3bd3e003dee8b48958a2a299))
+
+## [0.6.5](https://github.com/getplumber/plumber/compare/v0.6.4...v0.6.5) (2026-10-16)
+
+
+### ✨ Features
+
+* **brand:** teal banner and terminal accent for the new identity ([4330818](https://github.com/getplumber/plumber/commit/43308181325a660f8a16c1d6ac7ee0770cc81bc0)), closes [#09C3C3](https://github.com/getplumber/plumber/issues/09C3C3)
+
+
+### 📚 Documentation
+
+* **readme:** teal wordmark in the plumber analyze recording ([5917a18](https://github.com/getplumber/plumber/commit/5917a183e112f4c3ed3e86762efd9fc2f8a11de3))
+
+## [0.6.4](https://github.com/getplumber/plumber/compare/v0.6.3...v0.6.4) (2026-10-15)
+
+
+### ✨ Features
+
+* **controls:** exempt listed images on a forbidden tag ([b95c432](https://github.com/getplumber/plumber/commit/b95c4325ea9243f0d41002cbd857717f5bf83bc2))
+
+
+### 📚 Documentation
+
+* add a pull request template ([fff78d0](https://github.com/getplumber/plumber/commit/fff78d096e6a5c3354a43218b7eb20f472b4be14))
+
+## [0.6.3](https://github.com/getplumber/plumber/compare/v0.6.2...v0.6.3) (2026-10-14)
+
+
+### ✨ Features
+
+* **cli:** the update notice names the upgrade command of the install channel ([7284a53](https://github.com/getplumber/plumber/commit/7284a53d3e7ff2628db90f85b0f0bf08daa8414a))
+
+
+### ✅ Tests
+
+* **cli:** pin the Homebrew prefixes alone and a go install build's version ([a193a10](https://github.com/getplumber/plumber/commit/a193a1031d134e49e76a2f874ac46aaefdc7a023))
+
+
+### 👷 CI/CD
+
+* prove that brew, mise and go install serve the latest release ([e25d155](https://github.com/getplumber/plumber/commit/e25d155f534309789c04c4aebea7be2e3321562b))
+* the mise channel check resolves without the 24-hour release age ([af8ce1e](https://github.com/getplumber/plumber/commit/af8ce1e30da3e3ae8f958bba5a970d3bb10be7bd))
+
+## [0.6.2](https://github.com/getplumber/plumber/compare/v0.6.1...v0.6.2) (2026-10-14)
+
+
+### ✨ Features
+
+* **report:** platform mode closes a withheld policy on the Score block too ([00ae5de](https://github.com/getplumber/plumber/commit/00ae5de556a4507da70dcbd4dcd942958f69a614))
+* **report:** the withheld score closes on the Score block too ([0a909cf](https://github.com/getplumber/plumber/commit/0a909cf8d224b41d7b966838103693f2d40309d0))
+
+
+### 🐛 Bug Fixes
+
+* **report:** findings, never issues, in every user-facing text ([b809185](https://github.com/getplumber/plumber/commit/b80918596b53d189e76098e22f4432e1cb4f8b3e))
+
+
+### 📚 Documentation
+
+* **readme:** add Duplicati to the adopters row ([7d3a0e0](https://github.com/getplumber/plumber/commit/7d3a0e0bbad6c1f1de6815a193491929795b36f7)), closes [duplicati/duplicati#7259](https://github.com/duplicati/duplicati/issues/7259)
+
+
+### ✅ Tests
+
+* **report:** a degraded run writes its artifacts above the withheld block ([a0d6790](https://github.com/getplumber/plumber/commit/a0d6790d1425b9c2741e368bac840b1ba98c1ffc))
+
+## [0.6.1](https://github.com/getplumber/plumber/compare/v0.6.0...v0.6.1) (2026-10-12)
+
+
+### ✨ Features
+
+* **conf:** trust Plumber's own GitLab component by default ([b400431](https://github.com/getplumber/plumber/commit/b400431f80eaa088592ad480f77b4940a1781804))
+* **controls:** components and functions must come from authorized sources ([b2bb03a](https://github.com/getplumber/plumber/commit/b2bb03a6cb85107574864fa1600027be0a71df0c))
+* **gitlab:** collect run: step functions and the registry host in the IR ([59c9ddd](https://github.com/getplumber/plumber/commit/59c9ddde55df1b0158f096b351684db6084e9aaf))
+* **score:** component and function sources in the contextual score ([44c5d28](https://github.com/getplumber/plumber/commit/44c5d28676146ae99be9d391e3e9edc79a8d4a76))
+
+
+### 🐛 Bug Fixes
+
+* **build:** move to the Go 1.26.9 toolchain ([6449f05](https://github.com/getplumber/plumber/commit/6449f054e6e7e5a8183d12f34d295d6dbfabf975))
+
+## [0.6.0](https://github.com/getplumber/plumber/compare/v0.5.24...v0.6.0) (2026-10-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **analyze:** score letters, --min-score and --min-points gates and badges now read the contextual score. Run with --score-profile v3 or set PLUMBER_ANALYZE_SCORE_PROFILE=v3 to keep the previous formula.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Ft8dmcMLK7V9XZh7JX4vzs
+
+### ✨ Features
+
+* **analyze:** the contextual score is the default, on every output, with the labelled corpus and the migration report ([41eff60](https://github.com/getplumber/plumber/commit/41eff6097504ed9a9b342c7bbf341398057c90e3))
+* **situation:** job facts for attack paths, entry subjects, push trigger filters and cache inheritance ([89f30e4](https://github.com/getplumber/plumber/commit/89f30e45482f21ffd8b16addfc50c7db40db7a14))
+
+## [0.5.24](https://github.com/getplumber/plumber/compare/v0.5.23...v0.5.24) (2026-10-08)
+
+
+### ✨ Features
+
+* **config:** exempt dependabot actions from the pin-by-SHA default ([834d9c4](https://github.com/getplumber/plumber/commit/834d9c4d1fd793b49e58528ed88de6399b0996c4))
+
+
+### 📚 Documentation
+
+* **readme:** add Outscale and Telstra to the adopters row ([428a960](https://github.com/getplumber/plumber/commit/428a96058ece0b0474d8025882e5d0e90064be2d))
+
+
+### ✅ Tests
+
+* **control:** pin the shipped pin-by-SHA trust boundary to GitHub-owned orgs ([ec5c1ef](https://github.com/getplumber/plumber/commit/ec5c1ef0afcaeb785beb7f8b75aff7317f9a69e8)), closes [#531](https://github.com/getplumber/plumber/issues/531)
+
+## [0.5.23](https://github.com/getplumber/plumber/compare/v0.5.22...v0.5.23) (2026-10-07)
+
+
+### ✨ Features
+
+* **config:** trust jfrog-fastci actions in the default allowlist ([4b55d04](https://github.com/getplumber/plumber/commit/4b55d04c37a9b3fa975ce01b319ee26d80e4e407))
+
+## [0.5.22](https://github.com/getplumber/plumber/compare/v0.5.21...v0.5.22) (2026-10-07)
+
+
+### ✨ Features
+
+* **config:** trust CodSpeedHQ actions in the default allowlist ([27f0d74](https://github.com/getplumber/plumber/commit/27f0d748b4cbedc83a7396bec9ad3c9abe8ca2a1))
+
+## [0.5.21](https://github.com/getplumber/plumber/compare/v0.5.20...v0.5.21) (2026-10-07)
+
+
+### ✨ Features
+
+* **#362:** run the job in a dedicated environment ([69fc105](https://github.com/getplumber/plumber/commit/69fc1059229e5d167b838aeb834443abdf987360)), closes [#362](https://github.com/getplumber/plumber/issues/362)
+
+
+### 📚 Documentation
+
+* **#362:** scope GITLAB_TOKEN to the plumber environment ([85caadb](https://github.com/getplumber/plumber/commit/85caadb3153bce40c56a1a27fa179b60cab70ae0)), closes [#362](https://github.com/getplumber/plumber/issues/362)
+* **readme:** add Stellarium to the adopters row ([338ab07](https://github.com/getplumber/plumber/commit/338ab0709d3404c119074c9d40fb5fd3c7a28217))
+
+## [0.5.20](https://github.com/getplumber/plumber/compare/v0.5.19...v0.5.20) (2026-10-03)
+
+
+### ✨ Features
+
+* **control:** a role per issue code and one severity source ([d1a6b4a](https://github.com/getplumber/plumber/commit/d1a6b4a329449ed16dca1a8a8c22902a33edf771))
+
+## [0.5.19](https://github.com/getplumber/plumber/compare/v0.5.18...v0.5.19) (2026-10-03)
+
+
+### ✨ Features
+
+* **control:** evaluate the situation facts and attach them to the analysis ([399b67d](https://github.com/getplumber/plumber/commit/399b67de7e1e9eae4ca4c67669f20153c2a461d1))
+* **gitlab:** jobs carry only and except ([ce1bdf5](https://github.com/getplumber/plumber/commit/ce1bdf50a5c78e9b51e1791604ea01349faaeca4))
+* **situation:** per-job situation facts and their engine entry point ([3f286fa](https://github.com/getplumber/plumber/commit/3f286fa64d6953d3a05d73fa2b5c4ec6a10ec297))
+
+## [0.5.18](https://github.com/getplumber/plumber/compare/v0.5.17...v0.5.18) (2026-10-02)
+
+
+### ✨ Features
+
+* **github:** collect the repository visibility into the pipeline ([0f8e228](https://github.com/getplumber/plumber/commit/0f8e228503eec47466a6d5fb4b3da6f578a04dfb))
+* **github:** jobs carry runs-on, needs, caches and artifacts ([7d98eff](https://github.com/getplumber/plumber/commit/7d98efff485cbd1e464a03844c1cfaa870da714a))
+* **gitlab:** copy the project visibility onto the pipeline ([6f3c660](https://github.com/getplumber/plumber/commit/6f3c6609a666497673fba3b47f42b896f4bfba44))
+* **gitlab:** jobs carry needs, caches, artifacts and environment ([b40dcc5](https://github.com/getplumber/plumber/commit/b40dcc5441e3a3e40b4bc671570244415ba51b92))
+* **ir:** visibility, runs-on, needs, caches and artifacts on the pipeline model ([9bd2d5a](https://github.com/getplumber/plumber/commit/9bd2d5a8b4650972614915ca50eb94ef3e777fff))
+
+
+### 📚 Documentation
+
+* **readme:** use the official Resty logo in the adopters row ([40125a7](https://github.com/getplumber/plumber/commit/40125a7e23f7f9c3f29d595e51dba32a5a4af214))
+
+## [0.5.17](https://github.com/getplumber/plumber/compare/v0.5.16...v0.5.17) (2026-10-02)
+
+
+### ✨ Features
+
+* **analyze:** accept the repository to scan as a positional target ([14f3908](https://github.com/getplumber/plumber/commit/14f39087e95df04d267cb64c8649562134528925))
+
+
+### 📚 Documentation
+
+* show the positional target in the remote-scan examples ([c991a47](https://github.com/getplumber/plumber/commit/c991a470b23ba197fa143b9ba44ac6eab7d124bd))
+
+## [0.5.16](https://github.com/getplumber/plumber/compare/v0.5.15...v0.5.16) (2026-09-30)
+
+
+### 🐛 Bug Fixes
+
+* **docker:** build the image binary for the target platform ([8363ff5](https://github.com/getplumber/plumber/commit/8363ff5989e1962bb796b45b517b21f0135a0948))
+
+
+### 📚 Documentation
+
+* **contributing:** describe the release order and its operation ([0e07fa2](https://github.com/getplumber/plumber/commit/0e07fa2af83a34a0cf001c0fd23809987450119e))
+* **readme:** focused CLI README with a real run GIF and a new banner ([4a1e7a3](https://github.com/getplumber/plumber/commit/4a1e7a38bd8b3ac576cbddb402d92548fcf3e465)), closes [getplumber/getplumber.io#438](https://github.com/getplumber/getplumber.io/issues/438)
+
+
+### 👷 CI/CD
+
+* **release:** add the scripts that pin the image digest at the tag ([9fca2fe](https://github.com/getplumber/plumber/commit/9fca2fecf83b2cdefa1720a2282e50634e7028ff))
+* **release:** build the image before the tag, pin its digest in it ([858a132](https://github.com/getplumber/plumber/commit/858a13270b51c8d7fbef5b28c730922bd345b180))
+* **release:** pin v0.5.15 refs [skip ci] ([20d607d](https://github.com/getplumber/plumber/commit/20d607de884abfa47020e939a5b5bfe055807d4e))
+
+## [0.5.15](https://github.com/getplumber/plumber/compare/v0.5.14...v0.5.15) (2026-09-29)
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** banner reads "CI/CD Security Scanner for GitHub & GitLab" ([806e12a](https://github.com/getplumber/plumber/commit/806e12af24726b19d4e694254bb2665a8e600697))
+* **cmd:** banner reads just "CI/CD Security Scanner" ([ad8cd33](https://github.com/getplumber/plumber/commit/ad8cd337b435650f1d5433db5550b0d48085f2af))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.14 refs [skip ci] ([8b4214b](https://github.com/getplumber/plumber/commit/8b4214b3af36d5aeceb2e3cf4d01af62d1751a36))
+
+## [0.5.14](https://github.com/getplumber/plumber/compare/v0.5.13...v0.5.14) (2026-09-29)
+
+
+### 🐛 Bug Fixes
+
+* **gitlab:** debug log keeps the GraphQL request side only ([56c0924](https://github.com/getplumber/plumber/commit/56c092473ba84d9e83c45c1bde925545ddd94002))
+* **gitlab:** resolve image references only from variables the job can see ([e34aa5f](https://github.com/getplumber/plumber/commit/e34aa5fd4ce8225245a09948901c509e196cf2c0))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.13 refs [skip ci] ([6932291](https://github.com/getplumber/plumber/commit/69322917682f64d12c1a9a0de53a28becb8d9805))
+
+## [0.5.13](https://github.com/getplumber/plumber/compare/v0.5.12...v0.5.13) (2026-09-29)
+
+
+### ✨ Features
+
+* **ir,github:** carry if conditions for jobs, actions and run scripts ([4195575](https://github.com/getplumber/plumber/commit/419557508ca2f205831f9ef9ee457f9389f4b470)), closes [#497](https://github.com/getplumber/plumber/issues/497)
+
+
+### 🐛 Bug Fixes
+
+* **policies:** resolve the cache-poisoning release path per trigger ([37dd0f8](https://github.com/getplumber/plumber/commit/37dd0f84cb30e64e9fd6fafb90853b6c13fe78d3)), closes [#497](https://github.com/getplumber/plumber/issues/497)
+
+
+### 📚 Documentation
+
+* **cache-poisoning:** describe the per-trigger resolution and ISSUE-717 everywhere the control is documented ([c626275](https://github.com/getplumber/plumber/commit/c626275434ca5a6d802e517e5995dac6f041e339)), closes [#497](https://github.com/getplumber/plumber/issues/497)
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.12 refs [skip ci] ([6c3956c](https://github.com/getplumber/plumber/commit/6c3956c24fcb1d89660938466249b9b36e427e18))
+
+## [0.5.12](https://github.com/getplumber/plumber/compare/v0.5.11...v0.5.12) (2026-09-28)
+
+
+### ✨ Features
+
+* **config:** trust the whole Microsoft Artifact Registry by default ([cb8ce1c](https://github.com/getplumber/plumber/commit/cb8ce1cc6609c3d369c7ce74c6766c6d6031adb7))
+
+
+### 📚 Documentation
+
+* **readme:** fix the quick start for zero-config runs and homebrew 6 tap trust ([bf30577](https://github.com/getplumber/plumber/commit/bf3057794ecf4c821c08d26869bd54dd76df64b6))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.11 refs [skip ci] ([9984299](https://github.com/getplumber/plumber/commit/99842996a0677a720ea0e009d6b3ad27609a48f1))
+
+## [0.5.11](https://github.com/getplumber/plumber/compare/v0.5.10...v0.5.11) (2026-09-28)
+
+
+### 🐛 Bug Fixes
+
+* **sarif:** anchor a repository-level finding to the repository root ([af21030](https://github.com/getplumber/plumber/commit/af21030ef23790180cec8cf548f6f9fa8f060345)), closes [#352](https://github.com/getplumber/plumber/issues/352)
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.10 refs [skip ci] ([3b6af14](https://github.com/getplumber/plumber/commit/3b6af14b803028a785a97c7327d24f4fd41ef51a))
+
+## [0.5.10](https://github.com/getplumber/plumber/compare/v0.5.9...v0.5.10) (2026-09-27)
+
+
+### 🐛 Bug Fixes
+
+* **control:** a failed policy marks only the controls it emits, strict evaluation moves to the tests ([7f3dd6c](https://github.com/getplumber/plumber/commit/7f3dd6c1fded39e1b1a1d63c8e21cc0fede4aba9))
+* **control:** a policy that fails to evaluate degrades the run instead of passing it ([ec9813e](https://github.com/getplumber/plumber/commit/ec9813e75a7c48f391792cdddbe84fbc06e18740)), closes [#489](https://github.com/getplumber/plumber/issues/489)
+* **policies:** a recursive workspace upload packs .git, a Git dot-file does not ([e52a267](https://github.com/getplumber/plumber/commit/e52a267b3855b7771af587e4a79f3cdc4df59e83))
+* **policies:** an upload of a path under the workspace does not pack .git ([07b0c26](https://github.com/getplumber/plumber/commit/07b0c26761fc97918ec95381293b6c7fd098ecb1))
+* **policies:** artipacked handles several upload-artifact steps in one job ([d4e9402](https://github.com/getplumber/plumber/commit/d4e9402f981790a7cf3ab86fec1d23406e8cd1cb)), closes [#489](https://github.com/getplumber/plumber/issues/489)
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.9 refs [skip ci] ([c93bf1c](https://github.com/getplumber/plumber/commit/c93bf1c71c2ba731082250cdce1a775980fe32a3))
+
+## [0.5.9](https://github.com/getplumber/plumber/compare/v0.5.8...v0.5.9) (2026-09-27)
+
+
+### 🐛 Bug Fixes
+
+* **control:** derive the disabled-control set from ControlsConfig ([aa486ae](https://github.com/getplumber/plumber/commit/aa486aec4b4691928650d7cf18f1ff1f4d7f987a))
+
+
+### ♻️ Refactoring
+
+* one implementation for each duplicated helper ([7295e37](https://github.com/getplumber/plumber/commit/7295e37ea6d6e040da0612c2558eefb5cbc24807))
+
+
+### 🔧 Chores
+
+* consistent naming, comment forms and signatures across packages ([b8f9ab6](https://github.com/getplumber/plumber/commit/b8f9ab6a63b12dee2fddd46c63be5bb59b9d1938))
+
+
+### 📚 Documentation
+
+* package comments for every package, deprecated identity helper removed ([e541e17](https://github.com/getplumber/plumber/commit/e541e17337ed18b9163b59dc76022341849f41a3))
+
+
+### ✅ Tests
+
+* **gitlab:** pin NormalizeYAMLValue on nested, non-string-keyed and scalar input ([04b4e21](https://github.com/getplumber/plumber/commit/04b4e21f603a72b9718e682f3efba8d3af886ffb))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.8 refs [skip ci] ([22f7fcd](https://github.com/getplumber/plumber/commit/22f7fcd3fffbfe05e52adf3f85b79b9eb9f01ee7))
+
+## [0.5.8](https://github.com/getplumber/plumber/compare/v0.5.7...v0.5.8) (2026-09-23)
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** the bill mirrors the platform's byte and edge bounds, a bill the platform would refuse is omitted whole ([d94a6c0](https://github.com/getplumber/plumber/commit/d94a6c03bc65a30140fc6fbf8361be02b8275ce2))
+* **gitlab,pbom:** a component include carries its project, the bill of materials can key the component ([34480c8](https://github.com/getplumber/plumber/commit/34480c89ad32f2b918b5caad53c959c004bae3ab))
+
+
+### ✅ Tests
+
+* **cmd:** the edge bound is pinned through the services and runner tags terms (review) ([7ba89d7](https://github.com/getplumber/plumber/commit/7ba89d77ed8a3c070b2449f0c8e3ef032be7366d))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.7 refs [skip ci] ([0dd46fb](https://github.com/getplumber/plumber/commit/0dd46fb26659102a3a3f01660d51eb0f06dd2ca0))
+
+## [0.5.7](https://github.com/getplumber/plumber/compare/v0.5.6...v0.5.7) (2026-09-23)
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** the bill's bounds are measured on the wire section, an image naming more than 500 jobs omits the bill ([91a74d9](https://github.com/getplumber/plumber/commit/91a74d9edd2a549f8fbbc7dfb09323a3d865f35f))
+* **cmd:** the platform push carries the pipeline bill of materials (bom, schema 1, bounded) ([c0f1a21](https://github.com/getplumber/plumber/commit/c0f1a2156b09ebc5360d710b388a80bea4222645))
+* **ir,gitlab,pbom:** a job carries its runner tags, the bill of materials names each job's services and tags ([1d3c9a6](https://github.com/getplumber/plumber/commit/1d3c9a634d256d38616b7e4bf51f3239167b3c5e))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.6 refs [skip ci] ([ab18ada](https://github.com/getplumber/plumber/commit/ab18adac56e4df973feac470ec9c20751b1a2f90))
+
+## [0.5.6](https://github.com/getplumber/plumber/compare/v0.5.5...v0.5.6) (2026-09-22)
+
+
+### 🐛 Bug Fixes
+
+* **catalog:** the control catalog names the gitlab tier a control or a field requires (ask 56) ([8130a2c](https://github.com/getplumber/plumber/commit/8130a2ceb4b264c47d261c0e48873c39ed339af7))
+* **configuration,policies:** the default branch is a forbidden include version by default, mr fields lose descriptions ([50a60b0](https://github.com/getplumber/plumber/commit/50a60b01f1286e84ce91bc0d88db936e83412d88))
+* **control,configuration:** CTRL-102 is named container images must not use forbidden reference, the name copies agree ([7ebbb6a](https://github.com/getplumber/plumber/commit/7ebbb6af275276329ac83d8624c87e3938fb2c6b))
+* **policies:** every gitlab finding message reads as one clear sentence with its technical tokens quoted ([c298ed0](https://github.com/getplumber/plumber/commit/c298ed0958fa593c4f0fa805aa3112877f9f2493))
+
+
+### ✅ Tests
+
+* **policies:** every rewritten label and message branch is rendered by the corpus, ISSUE-506 labels are complete ([18d0215](https://github.com/getplumber/plumber/commit/18d021539c2536ec8150ede597ad1778f1edd3e5))
+* **policies:** the ISSUE-502 and ISSUE-601 message branches are asserted, the lint rejects empty backquotes ([9abef9a](https://github.com/getplumber/plumber/commit/9abef9a62efe6966b0a9d4251c74e3bb3645596b)), closes [#484](https://github.com/getplumber/plumber/issues/484)
+* **policies:** the ISSUE-505 reasons are asserted and every string array in finding data passes the lint ([c684a76](https://github.com/getplumber/plumber/commit/c684a76b460293376a83c4498bc4867301732871))
+* **policies:** the squash clause of ISSUE-506 and every ISSUE-413 detail branch render through the lint ([3ec811e](https://github.com/getplumber/plumber/commit/3ec811e52381faf3b4d0ce6ac1c0abbfdcd58449))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.5 refs [skip ci] ([d874910](https://github.com/getplumber/plumber/commit/d874910d8fac9471959cbdfe74224e9c5378ae9f))
+
+## [0.5.5](https://github.com/getplumber/plumber/compare/v0.5.4...v0.5.5) (2026-09-22)
+
+
+### 🐛 Bug Fixes
+
+* **github:** a branch rename redirect is not a branch for ISSUE-402 ([ae2d2c2](https://github.com/getplumber/plumber/commit/ae2d2c211a5866495b456937c94b97c7ac9b3f00)), closes [#482](https://github.com/getplumber/plumber/issues/482) [#482](https://github.com/getplumber/plumber/issues/482)
+* **gitlab:** spec:include input files contribute no jobs to attribution ([57d8c82](https://github.com/getplumber/plumber/commit/57d8c8259adc89571c8cdbb7acebb5bff76a72c2)), closes [#471](https://github.com/getplumber/plumber/issues/471) [#471](https://github.com/getplumber/plumber/issues/471)
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.4 refs [skip ci] ([5dbcedb](https://github.com/getplumber/plumber/commit/5dbcedb5b4e05f90a9f7ef0e20f0c486c55dd42f))
+
+## [0.5.4](https://github.com/getplumber/plumber/compare/v0.5.3...v0.5.4) (2026-09-21)
+
+
+### ✨ Features
+
+* **catalog:** export toggle semantics for behavior-switch booleans ([46c5014](https://github.com/getplumber/plumber/commit/46c501409e513599fd4c1a9e3374570ab9364690))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.3 refs [skip ci] ([a36dcb4](https://github.com/getplumber/plumber/commit/a36dcb482be211466d0c1f6cdb23c4e4f9531930))
+
+## [0.5.3](https://github.com/getplumber/plumber/compare/v0.5.2...v0.5.3) (2026-09-19)
+
+
+### 🐛 Bug Fixes
+
+* **gitlab:** a required template matches its identity from the ref, not only its file path ([056e7c8](https://github.com/getplumber/plumber/commit/056e7c8a1b1f7add4efb94ce62d10862d705bc38))
+* **gitlab:** a versioned template include keeps its template identity when the tag listing fails ([724aa10](https://github.com/getplumber/plumber/commit/724aa109314e2ef0a98b0f5f5fee5af7c0d999b0))
+* **platform:** a linked run never calls GitLab for an include the platform served without its observation ([d990b31](https://github.com/getplumber/plumber/commit/d990b31821a4aa31b471ff9e1dbd9c741fcf39fb))
+* **platform:** a version fact the platform did not serve reads as platform_observation_missing, not as a failed probe ([52e1c47](https://github.com/getplumber/plumber/commit/52e1c475b86ea131d6bdae02b996ee464146f5f9))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.2 refs [skip ci] ([cd7ef86](https://github.com/getplumber/plumber/commit/cd7ef86a1f0b0ac42a794a2b6638d83805e85516))
+
+## [0.5.2](https://github.com/getplumber/plumber/compare/v0.5.1...v0.5.2) (2026-09-18)
+
+
+### ✨ Features
+
+* **identity:** recipe version 6, one identity per rule for ISSUE-405, ISSUE-408 and ISSUE-417 ([b4f43ed](https://github.com/getplumber/plumber/commit/b4f43eda2f2620ef77942c42cc62119b276ced99))
+* **policies:** one finding per rule for missing required templates, components and actions (row 107) ([50f6cf7](https://github.com/getplumber/plumber/commit/50f6cf7cd78c635c79eff0a10c87930adecb57d7))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.1 refs [skip ci] ([0648860](https://github.com/getplumber/plumber/commit/06488605dca5221678e74826a9c88e60c79f578b))
+
+## [0.5.1](https://github.com/getplumber/plumber/compare/v0.5.0...v0.5.1) (2026-09-17)
+
+
+### 🐛 Bug Fixes
+
+* **component:** run the plumber job on branch pipelines with an open MR and on plumber/ branches ([045fe6f](https://github.com/getplumber/plumber/commit/045fe6fcd179f0d0d7e680379a1a9230371d3299)), closes [#476](https://github.com/getplumber/plumber/issues/476)
+
+
+### 📚 Documentation
+
+* **component:** list when the plumber job runs and the workflow rule that avoids a duplicate pipeline ([c083e0a](https://github.com/getplumber/plumber/commit/c083e0a430f6b6f91300c69d9e6dec845618bee9)), closes [getplumber/plumber#476](https://github.com/getplumber/plumber/issues/476)
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.5.0 refs [skip ci] ([1472696](https://github.com/getplumber/plumber/commit/1472696cbf44a5d6a61e944d49e8a5bbcdb61c7e))
+
+## [0.5.0](https://github.com/getplumber/plumber/compare/v0.4.63...v0.5.0) (2026-09-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **identity:** every ISSUE-406 and ISSUE-409 finding re-keys; a dismissal made under recipe version 4 no longer suppresses them and the platform re-detects the issue once.
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FUFtr3m8zC2mVNKVTQvaNz
+
+### ✨ Features
+
+* **identity:** recipe version 5, the override fingerprint keys ISSUE-406 and ISSUE-409 ([38c87b0](https://github.com/getplumber/plumber/commit/38c87b0f41e3f2deb1b205e92eaa66ac3095199c))
+* **ir:** fingerprint an include's override content from the overridden keys and their values ([a8378a5](https://github.com/getplumber/plumber/commit/a8378a566d494912684e67cdecf65156dbc2c7be))
+* **policies:** overridden findings carry the override fingerprint and the overridden jobs ([e133aba](https://github.com/getplumber/plumber/commit/e133aba7b289a6409776c5da3a0cb6a2a07f2e18))
+
+
+### 🐛 Bug Fixes
+
+* **ir:** the override fingerprint hashes the whole local job block, nested keys included ([12fac4c](https://github.com/getplumber/plumber/commit/12fac4cbc272594177f1271b52ab78e28d0bb164))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.63 refs [skip ci] ([9c6f60d](https://github.com/getplumber/plumber/commit/9c6f60da03cdaa35702d3c372cb21e8ec5049fd5))
+
+## [0.4.63](https://github.com/getplumber/plumber/compare/v0.4.62...v0.4.63) (2026-09-14)
+
+
+### ✨ Features
+
+* **cmd:** push a linked run that evaluated nothing, with the marker the platform records (row 63) ([c713d04](https://github.com/getplumber/plumber/commit/c713d0459c8f540a8d287861e5c703cba271822b))
+* **control:** drive platform-mode collection from the union of the resolved policies (row 62) ([f318bcb](https://github.com/getplumber/plumber/commit/f318bcbffa45e58766990c3c651a47840d02e1c2))
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** ignore --controls and --skip-controls on a linked run (row 64) ([f93ed94](https://github.com/getplumber/plumber/commit/f93ed94265d8bbedcda49adb298536a97abc52b0))
+* **cmd:** terminal, exit code and docs follow the policy verdicts on a linked run (row 62) ([9b5d4ff](https://github.com/getplumber/plumber/commit/9b5d4ff4e6df2d246a0d498b139f336c79b82ccb))
+
+
+### ♻️ Refactoring
+
+* **gitlab:** export the multi-document CI parser as ParseGitlabCIConf (row 54) ([0795790](https://github.com/getplumber/plumber/commit/0795790126fb4da92c4b0e731255d62b496987c2))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.62 refs [skip ci] ([1840df4](https://github.com/getplumber/plumber/commit/1840df493deca2b28add09484f5f5d5f629720af))
+
+## [0.4.62](https://github.com/getplumber/plumber/compare/v0.4.61...v0.4.62) (2026-09-12)
+
+
+### 🐛 Bug Fixes
+
+* **gitremote:** eat every userinfo @ up to the last one before the path ([d370cbd](https://github.com/getplumber/plumber/commit/d370cbd49aed5127ab7f53498bdbeb59b50a7c4d))
+* **platform:** a served empty include list is complete attribution, not unknown ([754ab69](https://github.com/getplumber/plumber/commit/754ab6909b07048359b02349f1d65b75421ce81c))
+* **platform:** use the includes the resolve endpoint serves ([dc10a57](https://github.com/getplumber/plumber/commit/dc10a578aea6acebaf97c3496fab7530459db739))
+
+
+### ✅ Tests
+
+* **platform:** pin the no-attribution branch of the includes served line ([9b18a79](https://github.com/getplumber/plumber/commit/9b18a79e016aecfaaa8cedf1712e9843cb09ac9d))
+* **platform:** pin the wire-level decode of resolve response includes ([4e2837d](https://github.com/getplumber/plumber/commit/4e2837d411892fa12d772e5f4527642743f80d00))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.61 refs [skip ci] ([cc366ec](https://github.com/getplumber/plumber/commit/cc366ec1261fbe5bac350a7114f1d55eae238139))
+
+## [0.4.61](https://github.com/getplumber/plumber/compare/v0.4.60...v0.4.61) (2026-09-12)
+
+
+### ✨ Features
+
+* **configuration:** export nullable on schema fields so an editor knows when unset is meaningful ([6ce3630](https://github.com/getplumber/plumber/commit/6ce3630a2a9b5a098e4afbe882f326f4e9bcd992))
+* **platform:** require --platform-allow-http before sending credentials to a plain-http platform ([fe0537c](https://github.com/getplumber/plumber/commit/fe0537c9e53b679bca389abc4c0a23aaf434c5e3))
+* **scoring:** withhold the score when no control was evaluated ([230a389](https://github.com/getplumber/plumber/commit/230a3897b6249c300d6a6ce5bdb9efcf11a5f007))
+
+
+### 🐛 Bug Fixes
+
+* **cmd:** keep the degraded-collection message ahead of the withheld score ([d594e7f](https://github.com/getplumber/plumber/commit/d594e7f2db81b7ce4b701bcee4c408d3b006efd7))
+* **scoring:** count a finding once per identity so the job and the platform score the same input ([ed43bb5](https://github.com/getplumber/plumber/commit/ed43bb5e81aa947890d9af76e556766fd8e3cd28))
+* **utils:** strip userinfo from the parsed git remote so a token clone still matches the analyzed project ([b571f61](https://github.com/getplumber/plumber/commit/b571f61b249822c4c72127657404e4bb3834ed0f))
+
+
+### 📚 Documentation
+
+* **plans:** cli batch 2, platform decision rows 41, 45, 46, 51, 52 ([4148d57](https://github.com/getplumber/plumber/commit/4148d5712ff6ae3447498083fb0588a4420e9314))
+
+
+### ✅ Tests
+
+* **cmd:** assert the withheld-score gate line when controls exist but none was evaluated ([7ecdabc](https://github.com/getplumber/plumber/commit/7ecdabc6a31d36f60799f29b677ffd429763f925))
+* **cmd:** pin the plain-http refusal on the GitHub analysis path ([894a527](https://github.com/getplumber/plumber/commit/894a527cc922380d4a74b50933314be14cd46be4))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.60 refs [skip ci] ([cb34e01](https://github.com/getplumber/plumber/commit/cb34e011033022edac1b6fcff27d1f951a29eef8))
+
+## [0.4.60](https://github.com/getplumber/plumber/compare/v0.4.59...v0.4.60) (2026-09-11)
+
+
+### ✨ Features
+
+* **platform:** decode policy min_points and the push response's global score into a verdict ([83dbfba](https://github.com/getplumber/plumber/commit/83dbfba4a29c12d3289fdfa399241dde3fed2a3c))
+* **platform:** evaluate resolved policies as first-class runs with no local fallback ([1fedc61](https://github.com/getplumber/plumber/commit/1fedc61831940190b8cdd34320fddc59ce1b1c0f))
+* **platform:** in platform mode the resolved policies drive the log, the push and the exit code ([8f4b6ba](https://github.com/getplumber/plumber/commit/8f4b6bac65126834551a4fb9224d1e2b54337a43))
+* **platform:** local gates, thresholds and the degraded exit are inert in platform mode ([551eac6](https://github.com/getplumber/plumber/commit/551eac6a1fa428b9207a14ef06523327803da856))
+* **platform:** per-policy artifacts, badge and MR comment from the platform verdict ([5ef59c2](https://github.com/getplumber/plumber/commit/5ef59c2099575a373b285b70f693f99bd2c66fad)), closes [#467](https://github.com/getplumber/plumber/issues/467)
+* **platform:** per-policy log sections and the platform verdict block ([13d0da9](https://github.com/getplumber/plumber/commit/13d0da926da10ac965caa4998ccbd0c03f6ab51c))
+
+
+### 🐛 Bug Fixes
+
+* **platform:** a --no-controls run is not platform mode in the summary ([65ae90c](https://github.com/getplumber/plumber/commit/65ae90cc6e57543755bee7b32d8abc71fda6b3b8))
+* **platform:** carry each run's not-evaluable marks in its policy report entry ([d16571b](https://github.com/getplumber/plumber/commit/d16571b9e262830af85cae67046981cafb5cd4a0))
+* **platform:** decode the gate strictly, only the global score tolerantly ([ef0733a](https://github.com/getplumber/plumber/commit/ef0733a5acd1cc5e07eb978ab6e691c06b5b3d59))
+* **platform:** honest verdict line, collection diagnostics and header in platform mode ([db8aedf](https://github.com/getplumber/plumber/commit/db8aedfae0ac5b0c129225d62b11445c823251ac))
+* **platform:** inventory runs keep their guards in platform mode, pin the run-level dismissal mark ([ee6de90](https://github.com/getplumber/plumber/commit/ee6de900cdc643a275e45f83b144f751b9941cf6))
+* **platform:** platform-mode artifacts carry only the policies' verdicts ([b8c3411](https://github.com/getplumber/plumber/commit/b8c3411398bd32b46f1c04be4befc404ec3ada9b))
+* **platform:** tolerant gate decode and validated global letter ([9c292fe](https://github.com/getplumber/plumber/commit/9c292fef1f924ed90fb181a9e43420edb4ec8fb4))
+* **platform:** track the two image controls independently in pbom verdicts ([2928548](https://github.com/getplumber/plumber/commit/2928548bbcea7e682d318ac1be548ae9b083253d))
+
+
+### 📚 Documentation
+
+* **platform:** platform mode evaluates only the platform's policies and takes its verdict ([8ff0c69](https://github.com/getplumber/plumber/commit/8ff0c6902240144bd4db5410b98838fa55a19b8f))
+* **platform:** replace em dashes and restore template backticks ([f73aa78](https://github.com/getplumber/plumber/commit/f73aa787ca47861265c4b59e256ec2718c72b5f8))
+
+
+### ✅ Tests
+
+* **platform:** cover outputControlEntries's multi-policy accumulation ([7e7fe68](https://github.com/getplumber/plumber/commit/7e7fe68076f34909d4318cd76d46f4cec1f0fe17))
+* **platform:** cover the post-action and pbom summaries through the cmd path ([7e334ba](https://github.com/getplumber/plumber/commit/7e334ba1056cefa1ec0398fa4af150f47eaf4821))
+* **platform:** cover the report's un-applied policy entry and min_points ([93b6185](https://github.com/getplumber/plumber/commit/93b6185a2fd51bbc07c353979309e2e0ae242a3e))
+* **platform:** cover the union's not-evaluable swap and the degraded sections ([e10cc50](https://github.com/getplumber/plumber/commit/e10cc5017512fd1fdac84c08a59c633de34a11d7)), closes [#220](https://github.com/getplumber/plumber/issues/220)
+* **platform:** pin the notEvaluable key removal in platform-mode json reports ([6cc5dd0](https://github.com/getplumber/plumber/commit/6cc5dd0621475c20c3a75c745d8ca7f85d72a9e0))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.59 refs [skip ci] ([8da00d4](https://github.com/getplumber/plumber/commit/8da00d42aee7c7a1b29526e3f7c2a32c69a06c5d))
+
+## [0.4.59](https://github.com/getplumber/plumber/compare/v0.4.58...v0.4.59) (2026-09-10)
+
+
+### ✨ Features
+
+* **platform:** propagate platform dismissals: match, mark, exclude from the score, push the marker ([ffe94ce](https://github.com/getplumber/plumber/commit/ffe94cef81ca55856e9a152de8e7317a30044a18)), closes [#447](https://github.com/getplumber/plumber/issues/447)
+* **scoring:** report an enabled but unconfigured control as not_evaluable (config_required) ([78ca84a](https://github.com/getplumber/plumber/commit/78ca84ac8773e25b0260669a3941ab6be13fae5c)), closes [#459](https://github.com/getplumber/plumber/issues/459)
+
+
+### 🐛 Bug Fixes
+
+* **platform:** declare the checkout safe for git and log why git failed ([31fa6e7](https://github.com/getplumber/plumber/commit/31fa6e714c0e26842094ee428ec522e898cc0b64)), closes [#464](https://github.com/getplumber/plumber/issues/464)
+* **platform:** review follow-ups: pin the run-level dismissal path, harden the git helper, docs ([d6e1b03](https://github.com/getplumber/plumber/commit/d6e1b03b9a58124ce0683cc0f9378f47a402bfb0))
+
+
+### 📚 Documentation
+
+* **platform:** design and plan for the safe checkout, unconfigured controls and dismissal propagation ([4ad52a0](https://github.com/getplumber/plumber/commit/4ad52a0c98af856807b8efb603021b7cace7fcd6))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.58 refs [skip ci] ([65610c8](https://github.com/getplumber/plumber/commit/65610c8332b1b9e155a043f4a5aa1e3577343c01))
+
+## [0.4.58](https://github.com/getplumber/plumber/compare/v0.4.57...v0.4.58) (2026-09-10)
+
+
+### ✨ Features
+
+* **platform:** export the score band and push final_points ([95216ef](https://github.com/getplumber/plumber/commit/95216ef76a24b1b6077bae8b2aa274f0d10d581c))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.57 refs [skip ci] ([d7bb560](https://github.com/getplumber/plumber/commit/d7bb560e3b0b582e07cc71972cc2114e285ce2f0))
+
+## [0.4.57](https://github.com/getplumber/plumber/compare/v0.4.56...v0.4.57) (2026-09-09)
+
+
+### ✨ Features
+
+* **cidigest:** add the wire-stable ci config digest_v1 replica (ADR-0034 rule 1) ([3cb009c](https://github.com/getplumber/plumber/commit/3cb009ca0d651caa1173545cde1f2dde40f18e13))
+* **platform:** decode project details, security policy, raw config and merge status from the snapshot ([f0abae3](https://github.com/getplumber/plumber/commit/f0abae3d2132fdc6d1cba27808cd0c0544cd6e47))
+* **platform:** evaluate merge settings and security policy from the snapshot lanes ([1892301](https://github.com/getplumber/plumber/commit/1892301fa2f0e0ae1eb25f861c10bdda774d9179))
+* **platform:** use the served merge status, ci errors and raw config ([607912c](https://github.com/getplumber/plumber/commit/607912cb3e2b32615095655c30e6373bb495bdae))
+
+
+### 🐛 Bug Fixes
+
+* **platform:** gate the served raw config on the anchor, validate the merge status ([628c343](https://github.com/getplumber/plumber/commit/628c34301eb415b4743b7617e1eed9912fbe83d5))
+* **platform:** serve the raw config only at the snapshot's commit; name absent lanes ([7faf706](https://github.com/getplumber/plumber/commit/7faf706c673b9f22bf51916a968b7f381842f029))
+
+
+### 📚 Documentation
+
+* **platform:** design spec for platform-mode collection without a GitLab token ([640128f](https://github.com/getplumber/plumber/commit/640128f99114e46f159904ff29e762bc9b251fa5))
+* **platform:** implementation plan for token-free platform-mode collection ([7c9e6d1](https://github.com/getplumber/plumber/commit/7c9e6d1c27b1f82a495371f31441b06cd892463d))
+* **platform:** rescope the platform-mode work to the snapshot lanes the cli does not consume yet ([68c25e5](https://github.com/getplumber/plumber/commit/68c25e5576129681056e80867c81e6ca61a6ff1c))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.56 refs [skip ci] ([2c9b116](https://github.com/getplumber/plumber/commit/2c9b116abe4096e04456e0f1b1662756eb3b000d))
+
+## [0.4.56](https://github.com/getplumber/plumber/compare/v0.4.55...v0.4.56) (2026-09-09)
+
+
+### ✨ Features
+
+* **catalog:** authored requiresConfig flag for controls inert without configuration ([#458](https://github.com/getplumber/plumber/issues/458)) ([747baab](https://github.com/getplumber/plumber/commit/747baabb1b15d57433b896526ebe3ba6d74051ba)), closes [getplumber/plumber#459](https://github.com/getplumber/plumber/issues/459)
+* **catalog:** export the control/issue catalog as the single source of truth ([#458](https://github.com/getplumber/plumber/issues/458)) ([15ed919](https://github.com/getplumber/plumber/commit/15ed91957b1ed746cf63a98f6d4f2c8679a67964)), closes [#448](https://github.com/getplumber/plumber/issues/448)
+
+
+### 🐛 Bug Fixes
+
+* **catalog:** drop the false debug-trace default; the engine has no built-in list ([6a7c2dd](https://github.com/getplumber/plumber/commit/6a7c2dd6f3ef45dce289c1fdbaf82d0c44b84b93))
+* **catalog:** rendered-string cleanup, contract guard tests and CI deadcode exemption ([#458](https://github.com/getplumber/plumber/issues/458)) ([8317e03](https://github.com/getplumber/plumber/commit/8317e03e526a85360019a69ea40bdbafc0b8f863))
+
+
+### 📚 Documentation
+
+* **catalog:** design spec and implementation plan for the catalog export ([#458](https://github.com/getplumber/plumber/issues/458)) ([6ebc83c](https://github.com/getplumber/plumber/commit/6ebc83ced4272ae162ea4bb93bbd846e5507721b))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.55 refs [skip ci] ([bad1d73](https://github.com/getplumber/plumber/commit/bad1d73e063cf3be2ec88591e5083b9fa46f17a7))
+
+## [0.4.55](https://github.com/getplumber/plumber/compare/v0.4.54...v0.4.55) (2026-09-07)
+
+
+### 🐛 Bug Fixes
+
+* address review comment on [#442](https://github.com/getplumber/plumber/issues/442) ([0d67cd6](https://github.com/getplumber/plumber/commit/0d67cd63952c92ba6c370511e90f8d3b61735ec9))
+* BUG: ISSUE-705 cannot see a ref-scoped type=gha buildx cache (scope= parameter ignored) ([#433](https://github.com/getplumber/plumber/issues/433)) ([25facb0](https://github.com/getplumber/plumber/commit/25facb03bda272faaa223c76f179269fa8c424f6))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.54 refs [skip ci] ([a5d3fd5](https://github.com/getplumber/plumber/commit/a5d3fd54c679e10dcb0e2b89fa122d2ecad75821))
+
+## [0.4.54](https://github.com/getplumber/plumber/compare/v0.4.53...v0.4.54) (2026-09-07)
+
+
+### 🐛 Bug Fixes
+
+* **ci:** build release binaries with Go 1.26.6 ([a5fc07c](https://github.com/getplumber/plumber/commit/a5fc07c785f62dd7be14b4794104e7f7fea8ca6f)), closes [#446](https://github.com/getplumber/plumber/issues/446)
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.53 refs [skip ci] ([b03e5d3](https://github.com/getplumber/plumber/commit/b03e5d3d5d168c741072f6833d2e9196a9e07066))
+
+## [0.4.53](https://github.com/getplumber/plumber/compare/v0.4.52...v0.4.53) (2026-09-07)
+
+
+### 🐛 Bug Fixes
+
+* **image:** move to Alpine 3.23 and bump x/crypto to v0.56.0 to clear image CVEs ([77425b9](https://github.com/getplumber/plumber/commit/77425b918cc6cae638b51c4aa80b2897358b83cf))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.52 refs [skip ci] ([dcafb49](https://github.com/getplumber/plumber/commit/dcafb49afc4d56183289cfcafcc9f66142a39341))
+
+## [0.4.52](https://github.com/getplumber/plumber/compare/v0.4.51...v0.4.52) (2026-09-03)
+
+
+### ✨ Features
+
+* **artifacts:** emit the analyzed commit ref in every artifact and the analyzed CI file in the JSON report ([#443](https://github.com/getplumber/plumber/issues/443)) ([15e5bd6](https://github.com/getplumber/plumber/commit/15e5bd69a5605aec893d65139bfe247a7dbdfbba))
+
+
+### 👷 CI/CD
+
+* **release:** pin v0.4.51 refs [skip ci] ([d71e846](https://github.com/getplumber/plumber/commit/d71e846c3c466dd81320057bed01aeb1a726ca85))
+
 ## [0.4.51](https://github.com/getplumber/plumber/compare/v0.4.50...v0.4.51) (2026-09-01)
 
 

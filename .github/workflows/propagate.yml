@@ -3,7 +3,9 @@ name: Propagate Release
 # Pushes a published release out to the repos that reference it:
 #  - gitlab.com/getplumber/plumber (CI/CD Catalog component): sync
 #    templates/plumber.yml, rewrite "pinned plumber version" marked README
-#    lines, write RELEASE_NOTES.md, commit to main and tag v${VERSION}. The
+#    lines, write RELEASE_NOTES.md (the component's own changes, built by
+#    scripts/release-component-notes.sh; the GitHub release keeps the full
+#    CLI changelog), commit to main and tag v${VERSION}. The
 #    GitLab tag pipeline then creates the release (Catalog publish requires
 #    a CI-created release, so the tag pipeline is the only valid path).
 #    Two commits land on main: the content sync (untagged), then a
@@ -17,10 +19,10 @@ name: Propagate Release
 #    (distinctively named so a stale-PR sweep only ever touches branches
 #    this workflow itself created), and open a PR for manual review. Runs
 #    after propagate-component (needs it for that SHA), not in parallel.
-# Called from release.yml after pin-refs, or run via workflow_dispatch to
-# re-propagate the latest release. Dispatching an older version fails the
-# template pin check on purpose: templates/plumber.yml on main only ever
-# carries the latest release's digest.
+# Called from release.yml once the release is published and its image
+# tagged, or run via workflow_dispatch to re-propagate the latest release.
+# Dispatching an older version fails the template pin check on purpose:
+# templates/plumber.yml on main only ever carries the latest release's digest.
 
 on:
   workflow_call:
@@ -65,7 +67,7 @@ jobs:
       component_sha: ${{ steps.sync.outputs.component_sha }}
     steps:
       - name: Checkout main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -77,7 +79,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           DIGEST_INPUT: ${{ inputs.digest }}
-          GH_TOKEN: ${{ github.token }}
+          CLI_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
           SHA="$(git rev-parse "v${VERSION}^{commit}")"
@@ -86,7 +88,9 @@ jobs:
             echo "digest mismatch: docker job says ${DIGEST_INPUT}, template has ${DIGEST}" >&2
             exit 1
           fi
-          gh release view "v${VERSION}" --json body --jq .body > /tmp/release-notes.md
+          # Not the GitHub release body: component users only need what
+          # changed in templates/plumber.yml, plus a link to the CLI release.
+          bash scripts/release-component-notes.sh "$VERSION" "$DIGEST" > /tmp/release-notes.md
           test -s /tmp/release-notes.md
           { echo "sha=${SHA}"; echo "digest=${DIGEST}"; } >> "$GITHUB_OUTPUT"
 
@@ -110,9 +114,7 @@ jobs:
       # already contains this release's actual template and release notes
       # (the only thing the second commit adds is the self-pin fix, which
       # has zero effect on how the component behaves), so pinning to it
-      # gives identical behavior to pinning the tag itself. This mirrors
-      # how pin-refs already handles the CLI's own README, just with the
-      # tag moved to the second commit instead of the first.
+      # gives identical behavior to pinning the tag itself.
       - name: Sync component repo and tag
         id: sync
         env:
@@ -224,7 +226,7 @@ jobs:
     steps:
       - name: Generate website App token
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@v3.4.0
         with:
           client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -232,7 +234,7 @@ jobs:
           repositories: getplumber.io
 
       - name: Checkout main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: main
           fetch-depth: 0
@@ -250,7 +252,7 @@ jobs:
           { echo "sha=${SHA}"; echo "digest=${DIGEST}"; } >> "$GITHUB_OUTPUT"
 
       - name: Checkout website
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           repository: getplumber/getplumber.io
           token: ${{ steps.app-token.outputs.token }}

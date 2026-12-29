@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/getplumber/plumber/capability"
 	"github.com/getplumber/plumber/configuration"
 	defaultconfig "github.com/getplumber/plumber/defaultConfig"
 	"github.com/sirupsen/logrus"
@@ -187,6 +188,30 @@ func init() {
 
 }
 
+// warnUndeclaredRunnerScope warns, once per provider, when an enabled
+// jobsMustRunOnAuthorizedRunners names in appliesTo a capability the effective
+// list does not declare: a run reports that control not evaluable
+// (capability_undeclared), and config view says why before any run.
+func warnUndeclaredRunnerScope(pc *configuration.PlumberConfig, effective []capability.Declaration) {
+	declared := map[string]bool{}
+	for _, d := range effective {
+		declared[d.Name] = true
+	}
+	for _, provider := range []string{configuration.ProviderGitLab, configuration.ProviderGitHub} {
+		c := pc.ControlsFor(provider).JobsMustRunOnAuthorizedRunners
+		if !c.IsEnabled() {
+			continue
+		}
+		for _, name := range c.ScopeCapabilities() {
+			if !declared[name] {
+				logrus.WithFields(logrus.Fields{"provider": provider, "capability": name}).
+					Warn("jobsMustRunOnAuthorizedRunners: appliesTo names a capability the effective list does not declare, the control is not evaluable")
+				break
+			}
+		}
+	}
+}
+
 func runConfigView(cmd *cobra.Command, args []string) error {
 	// Suppress debug logs for clean output (unless verbose)
 	if !verbose {
@@ -215,6 +240,17 @@ func runConfigView(cmd *cobra.Command, args []string) error {
 			return err
 		}
 	}
+
+	// The effective capabilities (spec 4.2): the file's own declarations, decoded the
+	// strict way and checked against the bounds (capability.FromFile, the step the
+	// provider shares, spec 4.6), filled in with the CLI's built-in list
+	// (capability.Effective). This is exactly what a standalone run uses, so `config
+	// view` always shows it, file key or not: without this a config carrying no
+	// capabilities key printed nothing at all, even though the built-in
+	// secret_detection capability was in force the whole time.
+	effective := capability.Effective(capability.FromFile(config.Capabilities, logrus.WithField("context", "capability")))
+	config.Capabilities = effective
+	warnUndeclaredRunnerScope(config, effective)
 
 	// Marshal to clean YAML (this strips comments)
 	cleanYAML, err := yaml.Marshal(config)

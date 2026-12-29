@@ -1,11 +1,13 @@
 package pbom
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/getplumber/plumber/internal/ir"
+	"github.com/getplumber/plumber/utils"
 )
 
 // GitHubComplianceData carries the GitHub-side compliance lookups
@@ -74,10 +76,12 @@ func (g *Generator) GenerateFromGitHubIR(pipeline *ir.NormalizedPipeline) *PBOM 
 		PBOMVersion: Version,
 		GeneratedAt: time.Now().UTC(),
 		Project: ProjectInfo{
-			Path:     g.projectPath,
-			Provider: "github",
-			URL:      g.gitlabURL,
-			Branch:   g.branch,
+			Path:      g.projectPath,
+			Provider:  "github",
+			URL:       g.gitlabURL,
+			Branch:    g.branch,
+			CommitSHA: g.commitSHA,
+			Ref:       g.ref,
 		},
 		ContainerImages: make([]ContainerImage, 0),
 		Includes:        make([]Include, 0),
@@ -90,49 +94,72 @@ func (g *Generator) GenerateFromGitHubIR(pipeline *ir.NormalizedPipeline) *PBOM 
 	return pbom
 }
 
-// processGitHubImages walks every job's image and services list,
-// dedupes by full image reference, aggregates the jobs that use each
-// image, and produces the ContainerImage shape consumers expect.
-// Mirrors processImages on the GitLab path so downstream tooling
+// processGitHubImages walks every job's image, docker:// steps and
+// services list, dedupes by full image reference, aggregates the jobs
+// that use each image, and produces the ContainerImage shape consumers
+// expect. Mirrors processImages on the GitLab path so downstream tooling
 // reads the same fields regardless of which provider produced the
-// PBOM.
+// PBOM. A docker:// step a composite action pulls in is listed too,
+// flagged nested with its chain, by the rule of processGitHubIncludes:
+// an image any job uses directly is direct, otherwise the first chain
+// seen is kept.
 func (g *Generator) processGitHubImages(pipeline *ir.NormalizedPipeline) []ContainerImage {
 	type entry struct {
 		ref      string
 		registry string
 		name     string
 		tag      string
+		nested   bool
+		via      []string
 	}
 	jobsByRef := map[string][]string{}
 	infoByRef := map[string]entry{}
 
-	addImage := func(img ir.Image, jobName string) {
+	addImage := func(img ir.Image, jobName string, nested bool, via []string) {
 		ref := normalizeImageRef(img)
 		if ref == "" {
 			return
 		}
 		jobsByRef[ref] = append(jobsByRef[ref], jobName)
-		if _, ok := infoByRef[ref]; !ok {
+		e, ok := infoByRef[ref]
+		if !ok {
 			tag := img.Tag
 			if img.Digest != "" {
 				tag = img.Digest
 			}
-			infoByRef[ref] = entry{
+			e = entry{
 				ref:      ref,
 				registry: img.Registry,
 				name:     img.Name,
 				tag:      tag,
+				nested:   nested,
 			}
+			if nested {
+				e.via = slices.Clone(via)
+			}
+		} else if !nested && e.nested {
+			e.nested, e.via = false, nil
 		}
+		infoByRef[ref] = e
 	}
 
 	for i := range pipeline.Jobs {
 		j := &pipeline.Jobs[i]
 		if j.Image != nil {
-			addImage(*j.Image, j.Name)
+			addImage(*j.Image, j.Name, false, nil)
+		}
+		for _, s := range j.StepImages {
+			addImage(s, j.Name, false, nil)
+		}
+		// The job's own docker:// steps are in StepImages; the nested
+		// ones are only in Uses.
+		for _, u := range j.Uses {
+			if ref, ok := strings.CutPrefix(u.Uses, "docker://"); ok && u.Nested && ref != "" {
+				addImage(utils.SplitGitHubImageRef(ref), j.Name, true, u.Via)
+			}
 		}
 		for _, s := range j.Services {
-			addImage(s, j.Name)
+			addImage(s, j.Name, false, nil)
 		}
 	}
 
@@ -151,6 +178,8 @@ func (g *Generator) processGitHubImages(pipeline *ir.NormalizedPipeline) []Conta
 			Name:     info.name,
 			Tag:      info.tag,
 			Jobs:     uniqueSortedStrings(jobsByRef[r]),
+			Nested:   info.nested,
+			Via:      info.via,
 		}
 		if g.githubData != nil {
 			if v, ok := g.githubData.ForbiddenTagImages[r]; ok {
@@ -168,26 +197,62 @@ func (g *Generator) processGitHubImages(pipeline *ir.NormalizedPipeline) []Conta
 // github/*, …) is left out of this layer — the PBOM is a complete
 // inventory; compliance interpretation lives on top via the
 // ForbiddenTag / UnpinnedActions enrichment hooks.
+//
+// The inventory is the resolved closure (spec 2026-10-16 section 8): an
+// entry reached only inside a composite action or a reusable workflow of
+// another repository is a Nested include carrying the chain of its first
+// occurrence, and a reference also used directly anywhere stays direct. The
+// include is keyed on the `uses` string as written, the key of the
+// compliance maps (unchanged, spec section 6). A relative `./x` nested in a
+// remote container is the scanned repository's own composite (plan ruling
+// 14), the same include as a direct `./x`.
 func (g *Generator) processGitHubIncludes(pipeline *ir.NormalizedPipeline) []Include {
 	type actionEntry struct {
 		ref     string
 		comment string
+		nested  bool
+		via     []string
 	}
 	actions := map[string]actionEntry{}
-	reusables := map[string]struct{}{}
+	reusables := map[string]actionEntry{}
+	note := func(m map[string]actionEntry, ref, comment string, nested bool, via []string) {
+		e, ok := m[ref]
+		if !ok {
+			e = actionEntry{ref: ref, comment: comment, nested: nested}
+			if nested {
+				e.via = slices.Clone(via)
+			}
+			m[ref] = e
+			return
+		}
+		// The version comment never depends on the job order (review of PR
+		// 549): the direct occurrence's comment wins on the flip from
+		// nested, and any occurrence with a comment fills an empty one.
+		if !nested && e.nested {
+			e.nested, e.via = false, nil
+			if strings.TrimSpace(comment) != "" {
+				e.comment = comment
+			}
+		}
+		if strings.TrimSpace(e.comment) == "" {
+			e.comment = comment
+		}
+		m[ref] = e
+	}
 
 	for i := range pipeline.Jobs {
 		j := &pipeline.Jobs[i]
 		if j.ReusableWorkflowUses != "" {
-			reusables[j.ReusableWorkflowUses] = struct{}{}
+			note(reusables, j.ReusableWorkflowUses, "", j.Nested, j.Via)
 		}
 		for _, u := range j.Uses {
-			if u.Uses == "" {
+			// A docker:// step, the job's own or a nested one, runs an
+			// image: processGitHubImages lists it under containerImages
+			// (#571).
+			if u.Uses == "" || strings.HasPrefix(u.Uses, "docker://") {
 				continue
 			}
-			if _, ok := actions[u.Uses]; !ok {
-				actions[u.Uses] = actionEntry{ref: u.Uses, comment: u.Comment}
-			}
+			note(actions, u.Uses, u.Comment, u.Nested, u.Via)
 		}
 	}
 
@@ -205,6 +270,8 @@ func (g *Generator) processGitHubIncludes(pipeline *ir.NormalizedPipeline) []Inc
 			Location: owner + "/" + repo,
 			Project:  owner,
 			Version:  ref,
+			Nested:   actions[r].nested,
+			Via:      actions[r].via,
 		}
 		if g.githubData != nil {
 			if unpinned, ok := g.githubData.UnpinnedActions[r]; ok {
@@ -253,6 +320,8 @@ func (g *Generator) processGitHubIncludes(pipeline *ir.NormalizedPipeline) []Inc
 			Type:     "reusableWorkflow",
 			Location: base,
 			Version:  ref,
+			Nested:   reusables[r].nested,
+			Via:      reusables[r].via,
 		}
 		out = append(out, inc)
 	}

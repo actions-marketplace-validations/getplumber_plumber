@@ -19,11 +19,14 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/rego"
 
 	"github.com/getplumber/plumber/finding/identity"
 	"github.com/getplumber/plumber/internal/ir"
+	policylib "github.com/getplumber/plumber/policies/lib"
 )
 
 // Finding is a single rule violation emitted by a policy.
@@ -53,8 +56,26 @@ type Finding struct {
 	// stamped once by StampFingerprints so every output format carries the same
 	// value and a consumer can track the same finding across runs even as line
 	// numbers drift. Empty until stamped, and for codeless findings.
-	Fingerprint string         `json:"-"`
-	Data        map[string]any `json:"-"`
+	Fingerprint string `json:"-"`
+	// Dismissed is set by control.MarkDismissed when the platform served this finding's identity
+	// as dismissed (#447); never emitted by MarshalJSON (the platform hashes that object) and
+	// never a status: pass|fail|not_evaluable is frozen.
+	Dismissed bool `json:"-"`
+	// Policies names the platform policies that reported this finding, set
+	// only on the deduplicated union the security-report writers (SARIF, the
+	// GitLab SAST report) build for a platform-mode run: one alert per
+	// finding, tagged with every policy it belongs to. Empty on every
+	// evaluated finding, and never serialised - MarshalJSON below enumerates
+	// the fields it emits, so the finding object the platform hashes into an
+	// identity (#467) is untouched by this.
+	Policies []string `json:"-"`
+	// Subject is what an entry-role finding reports as its entry (an
+	// untrusted expression, a checkout ref, an include at its ref) when the
+	// rule's other fields do not already name it. Lifted out of the Rego
+	// object like the canonical fields above and never emitted by
+	// MarshalJSON, so no output changes shape because a rule names it.
+	Subject string         `json:"-"`
+	Data    map[string]any `json:"-"`
 }
 
 // MarshalJSON flattens the canonical fields and the Data payload into
@@ -115,6 +136,13 @@ func (f Finding) identityInput() identity.Finding {
 		Message: f.Message,
 		Data:    f.Data,
 	}
+}
+
+// IdentityInput is the exported form of identityInput, for a caller outside this package that
+// needs the identity recipe's own view of the finding: the control package hashes it against the
+// platform's served dismissed_issues (#447) without duplicating the field selection.
+func (f Finding) IdentityInput() identity.Finding {
+	return f.identityInput()
 }
 
 // computeFingerprint hashes the identity field set above into the short, stable
@@ -218,6 +246,10 @@ func (f *Finding) UnmarshalJSON(b []byte) error {
 		f.URL = v
 		delete(raw, "url")
 	}
+	if v, ok := raw["subject"].(string); ok {
+		f.Subject = v
+		delete(raw, "subject")
+	}
 	if len(raw) > 0 {
 		f.Data = raw
 	}
@@ -276,7 +308,7 @@ func (e *Engine) LoadFromFSFiltered(fsys fs.FS, skip func(filename string, conte
 	return nil
 }
 
-// FindingsObserver, when non-nil, receives every finding slice Evaluate
+// FindingsObserver is the hook that, when non-nil, receives every finding slice Evaluate
 // returns. It exists for the identity harness in policies_test, which must
 // see every emission the test suite produces to prove each control keeps
 // emitting the fields its declared identity depends on. Production code never
@@ -292,21 +324,34 @@ func notifyFindingsObserver(fs []Finding) {
 	}
 }
 
-// Evaluate runs every loaded policy against pipeline and returns the
-// aggregated findings. Policies see a two-field input:
+// ModuleError is one policy module that failed to evaluate: the module name
+// (the .rego file name without its extension) and the engine's own error.
+type ModuleError struct {
+	Module string
+	Err    error
+}
+
+// EvaluateModules runs every loaded policy against pipeline and returns the
+// aggregated findings of the modules that evaluated, plus one ModuleError
+// per module that did not. A failing module never takes the others' findings
+// with it (#489): the caller decides what a failure means for the run (the
+// analysis degrades the failed policy's controls; the test suites fail on
+// any failure through their evaluateStrict helpers). The error return is
+// reserved for the cases where nothing could run at all (a nil pipeline, an
+// input that could not be built). Policies see a two-field input:
 //
-//	input.pipeline  — the NormalizedPipeline
-//	input.config    — an arbitrary map forwarded from .plumber.yaml
+//	input.pipeline  - the NormalizedPipeline
+//	input.config    - an arbitrary map forwarded from .plumber.yaml
 //
 // config may be nil. Pipeline must not be nil.
-func (e *Engine) Evaluate(ctx context.Context, pipeline *ir.NormalizedPipeline, config map[string]any) ([]Finding, error) {
+func (e *Engine) EvaluateModules(ctx context.Context, pipeline *ir.NormalizedPipeline, config map[string]any) ([]Finding, []ModuleError, error) {
 	if pipeline == nil {
-		return nil, fmt.Errorf("evaluate: nil pipeline")
+		return nil, nil, fmt.Errorf("evaluate: nil pipeline")
 	}
 
 	input, err := buildInput(pipeline, config)
 	if err != nil {
-		return nil, fmt.Errorf("evaluate: build input: %w", err)
+		return nil, nil, fmt.Errorf("evaluate: build input: %w", err)
 	}
 
 	names := make([]string, 0, len(e.modules))
@@ -316,18 +361,27 @@ func (e *Engine) Evaluate(ctx context.Context, pipeline *ir.NormalizedPipeline, 
 	sort.Strings(names)
 
 	var findings []Finding
+	var failed []ModuleError
 	for _, name := range names {
 		source := e.modules[name]
 		moduleFindings, err := evalModule(ctx, name, source, input)
 		if err != nil {
-			return nil, fmt.Errorf("evaluate module %q: %w", name, err)
+			failed = append(failed, ModuleError{Module: name, Err: err})
+			continue
 		}
 		findings = append(findings, moduleFindings...)
 	}
 	enrichFindingsWithJobLocation(findings, pipeline)
 	sortFindingsInPlace(findings)
 	notifyFindingsObserver(findings)
-	return findings, nil
+	return findings, failed, nil
+}
+
+// ModuleSource returns the source of a loaded module by name, so a caller
+// can read which issue codes a failed module declares.
+func (e *Engine) ModuleSource(name string) (string, bool) {
+	source, ok := e.modules[name]
+	return source, ok
 }
 
 // sortFindingsInPlace orders findings deterministically for stable JSON and CLI output.
@@ -389,6 +443,9 @@ func enrichFindingsWithJobLocation(findings []Finding, pipeline *ir.NormalizedPi
 	for i := range pipeline.Jobs {
 		byName[pipeline.Jobs[i].Name] = &pipeline.Jobs[i]
 	}
+	for i := range pipeline.HiddenJobs {
+		byName[pipeline.HiddenJobs[i].Name] = &pipeline.HiddenJobs[i]
+	}
 	for i := range findings {
 		f := &findings[i]
 		if f.Job == "" {
@@ -405,24 +462,99 @@ func enrichFindingsWithJobLocation(findings []Finding, pipeline *ir.NormalizedPi
 		// same action are otherwise indistinguishable, so this is what keeps
 		// their fingerprints apart. Runs before the Line fallback below so a
 		// job-level finding never matches an action by the job header line.
+		// A nested entry shares the line of the workflow step that pulled it
+		// in (spec 2026-10-16 R9), so a finding carrying definedIn matches
+		// the entry with that DefinedIn, and a finding without it never
+		// takes a nested entry's name: every direct identity is unchanged.
 		if f.Line != 0 {
+			definedIn, _ := f.Data["definedIn"].(string)
 			for k := range job.Uses {
-				if job.Uses[k].Line == f.Line && job.Uses[k].Name != "" {
-					if f.Data == nil {
-						f.Data = map[string]any{}
-					}
-					if _, has := f.Data["step"]; !has {
-						f.Data["step"] = job.Uses[k].Name
-					}
-					break
+				u := job.Uses[k]
+				match := u.Line == f.Line && !u.Nested
+				if definedIn != "" {
+					match = u.DefinedIn == definedIn
 				}
+				if !match || u.Name == "" {
+					continue
+				}
+				if f.Data == nil {
+					f.Data = map[string]any{}
+				}
+				if _, has := f.Data["step"]; !has {
+					f.Data["step"] = u.Name
+				}
+				break
+			}
+		}
+		anchor := job
+		if job.Nested {
+			anchor = nestedAnchor(byName, job)
+			markNestedJob(f, job)
+			// A rule naming the called workflow's own file would put the
+			// finding outside the scanned repository (R9): it moves to the
+			// anchor, the callee's line staying in definedIn.
+			if f.File == job.OriginFile {
+				f.File, f.Line = "", 0
 			}
 		}
 		if f.File == "" {
-			f.File = job.OriginFile
+			f.File = anchor.OriginFile
 		}
 		if f.Line == 0 {
-			f.Line = job.OriginLine
+			f.Line = anchor.OriginLine
+		}
+	}
+}
+
+// nestedAnchor is the job of the scanned repository a job appended from
+// another repository's workflow runs for: up its callers to the first job
+// that is not nested, the user's edit point (spec 2026-10-16, R9). With no
+// Callers the calling job is the name without its last segment (the
+// resolution names an appended job <caller>/<callee job>). The job itself
+// when no caller is known.
+func nestedAnchor(byName map[string]*ir.Job, job *ir.Job) *ir.Job {
+	cur := job
+	for range len(byName) {
+		if !cur.Nested {
+			break
+		}
+		up := ""
+		if len(cur.Callers) > 0 {
+			up = cur.Callers[0].Job
+		} else if i := strings.LastIndex(cur.Name, "/"); i > 0 {
+			up = cur.Name[:i]
+		}
+		next, ok := byName[up]
+		if !ok {
+			break
+		}
+		cur = next
+	}
+	if cur.Nested {
+		return job
+	}
+	return cur
+}
+
+// markNestedJob copies a nested job's provenance into its finding when the
+// rule did not: nested, the chain of calls, and the callee's own line.
+func markNestedJob(f *Finding, job *ir.Job) {
+	if f.Data == nil {
+		f.Data = map[string]any{}
+	}
+	if _, has := f.Data["nested"]; !has {
+		f.Data["nested"] = true
+	}
+	if _, has := f.Data["via"]; !has && len(job.Via) > 0 {
+		via := make([]any, len(job.Via))
+		for i, v := range job.Via {
+			via[i] = v
+		}
+		f.Data["via"] = via
+	}
+	if _, has := f.Data["definedIn"]; !has {
+		if d := ir.WorkflowDefinedIn(job.OriginFile, job.OriginLine); d != "" {
+			f.Data["definedIn"] = d
 		}
 	}
 }
@@ -445,13 +577,77 @@ func buildInput(pipeline *ir.NormalizedPipeline, config map[string]any) (map[str
 	}, nil
 }
 
+// EvaluateSituation evaluates the situation module on the same input the
+// controls see and returns data.situation.result as raw JSON. The module is
+// compiled alone, like every control module; it cannot import them and they
+// cannot import it. An undefined result is an error: the facts layer must
+// always answer, even with empty jobs.
+func (e *Engine) EvaluateSituation(ctx context.Context, source string, pipeline *ir.NormalizedPipeline, config map[string]any) (json.RawMessage, error) {
+	if config == nil {
+		config = map[string]any{}
+	}
+	input, err := buildInput(pipeline, config)
+	if err != nil {
+		return nil, fmt.Errorf("situation input: %w", err)
+	}
+	pq, err := prepared(ctx, "data.situation.result", "situation", source)
+	if err != nil {
+		return nil, fmt.Errorf("situation eval: %w", err)
+	}
+	rs, err := pq.Eval(ctx, rego.EvalInput(input))
+	if err != nil {
+		return nil, fmt.Errorf("situation eval: %w", err)
+	}
+	if len(rs) == 0 || len(rs[0].Expressions) == 0 {
+		return nil, fmt.Errorf("situation eval: data.situation.result is undefined")
+	}
+	raw, err := json.Marshal(rs[0].Expressions[0].Value)
+	if err != nil {
+		return nil, fmt.Errorf("situation result: %w", err)
+	}
+	return raw, nil
+}
+
+// libraryModules is the shared Rego library (policies/lib), compiled with
+// the policy modules that reference data.lib so a rule can import
+// data.lib.<name>. It is read and parsed once: a rule that imports it
+// pays the compile, never a re-parse. A library that does not parse is an
+// error of every rule that imports it, never a silent empty library.
+var libraryModules = sync.OnceValues(func() ([]*ast.Module, error) {
+	entries, err := fs.ReadDir(policylib.FS, ".")
+	if err != nil {
+		return nil, fmt.Errorf("read the rego library: %w", err)
+	}
+	var out []*ast.Module
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".rego") {
+			continue
+		}
+		src, err := fs.ReadFile(policylib.FS, e.Name())
+		if err != nil {
+			return nil, fmt.Errorf("read the rego library: %w", err)
+		}
+		m, err := ast.ParseModuleWithOpts("lib/"+e.Name(), string(src), ast.ParserOptions{RegoVersion: ast.DefaultRegoVersion})
+		if err != nil {
+			return nil, fmt.Errorf("parse the rego library: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+})
+
+// usesLibrary reports whether a policy source references the shared
+// library (an import of data.lib or a direct data.lib reference).
+func usesLibrary(source string) bool {
+	return strings.Contains(source, "data.lib")
+}
+
 func evalModule(ctx context.Context, name, source string, input map[string]any) ([]Finding, error) {
-	r := rego.New(
-		rego.Query(fmt.Sprintf("data.%s.deny", name)),
-		rego.Module(name+".rego", source),
-		rego.Input(input),
-	)
-	rs, err := r.Eval(ctx)
+	pq, err := prepared(ctx, fmt.Sprintf("data.%s.deny", name), name, source)
+	if err != nil {
+		return nil, err
+	}
+	rs, err := pq.Eval(ctx, rego.EvalInput(input))
 	if err != nil {
 		return nil, err
 	}

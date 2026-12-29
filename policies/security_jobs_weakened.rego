@@ -12,6 +12,8 @@ package security_jobs_weakened
 
 import rego.v1
 
+import data.lib.location
+
 # A single security job can be weakened in more than one way at once
 # (e.g. job-level `when: manual` AND a `rules:` override that pins
 # `when: manual`). Each weakening signal is its own deny rule so the
@@ -26,17 +28,17 @@ deny contains finding if {
 	_is_security_job(job.name)
 	input.config.securityJobsWeakened.allowFailureMustBeFalse == true
 	job.allowFailure == true
-	reason := "allow_failure: true masks scan failures"
 	finding := {
 		"code":     "ISSUE-410",
-		"severity": "high",
-		"message":  sprintf("security job %q is weakened: %s", [job.name, reason]),
+		"severity": "critical",
+		"message":  sprintf("Security job `%s` is weakened by `allow_failure: true`, which masks scan failures.", [job.name]),
 		"job":      job.name,
 		# detail is the identity discriminator (a job can be weakened in
 		# several ways at once). It is a stable token, NOT the prose reason:
 		# keying identity on the sentence would re-key every finding on a
 		# copy-edit. The wording lives in message only.
 		"detail": "allow_failure",
+		"line":   location.key_line(job, ["continue-on-error", "allow_failure"]),
 	}
 }
 
@@ -46,11 +48,10 @@ deny contains finding if {
 	_is_security_job(job.name)
 	input.config.securityJobsWeakened.whenMustNotBeManual == true
 	job.when == "manual"
-	reason := "when: manual prevents the scan from running automatically"
 	finding := {
 		"code":     "ISSUE-410",
-		"severity": "high",
-		"message":  sprintf("security job %q is weakened: %s", [job.name, reason]),
+		"severity": "critical",
+		"message":  sprintf("Security job `%s` is weakened by `when: manual`, which stops the scan from running automatically.", [job.name]),
 		"job":      job.name,
 		"detail":   "when_manual",
 	}
@@ -74,8 +75,8 @@ deny contains finding if {
 	_has_blocking_rule(job)
 	finding := {
 		"code":     "ISSUE-410",
-		"severity": "high",
-		"message":  sprintf("security job %q is weakened: rules overridden so the job will not run", [job.name]),
+		"severity": "critical",
+		"message":  sprintf("Security job `%s` is weakened by an overridden `rules:` block that stops the job from running.", [job.name]),
 		"job":      job.name,
 		# One finding per job for the rules case: the weakening is "the
 		# rules block neutralises the scan", so the specific when: value

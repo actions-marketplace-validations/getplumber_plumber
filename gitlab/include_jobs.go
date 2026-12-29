@@ -75,6 +75,17 @@ type IncludeJobs struct {
 	// this project. Its jobs are attributed to the include that pulled it in,
 	// so it contributes none at this level: an empty Jobs with Known true.
 	Nested bool
+
+	// ObservationMissing marks an include a host served WITHOUT the
+	// attribution that goes with it, on a run where that attribution is the
+	// host's to supply. It is a Known false with a cause: the question was
+	// never asked rather than asked and refused.
+	//
+	// The caller needs the two apart to say anything useful about it. An
+	// unresolved include points at this run's own credentials; an
+	// unobserved one points at what the host has collected so far, and no
+	// change to the runner's token would alter it.
+	ObservationMissing bool
 }
 
 // DeriveIncludeJobs answers "which jobs did each include contribute" for every
@@ -107,6 +118,7 @@ func DeriveIncludeJobs(req IncludeJobsRequest) ([]IncludeJobs, error) {
 	// correct answer for a project whose includes declare none and a
 	// degraded one for a project whose includes do.
 	inputsByHash := buildIncludeInputsMap(req.RawConfig, req.Conf.GitlabURL, req.ProjectPath)
+	specInputFiles := specIncludeLocalPaths(req.RawConfig)
 
 	for i, inc := range req.Includes {
 		lInclude := l.WithField("location", inc.Location)
@@ -134,6 +146,21 @@ func DeriveIncludeJobs(req IncludeJobsRequest) ([]IncludeJobs, error) {
 			continue
 		}
 
+		// A file the project loads through `spec:include` holds input
+		// definitions, not jobs. GitLab still lists it in the merged
+		// response's include list as a plain local include, and re-merging
+		// it on its own reads its top-level `inputs:` key as a job named
+		// "inputs" that the merged pipeline does not have (#471): one
+		// config-merge call nobody needed, then an error log per file for
+		// a phantom job. It is a KNOWN empty contribution, decided here
+		// before any host-served or fetched attribution, so every mode
+		// agrees on it.
+		if inc.Type == glOriginLocal && specInputFiles[normalizeLocalIncludePath(inc.Location)] {
+			lInclude.Debug("spec:include input file; it contributes no jobs")
+			out[i] = IncludeJobs{Jobs: []string{}, Known: true}
+			continue
+		}
+
 		// Already resolved by a host that served the attribution. JobsKnown
 		// is what permits skipping the request, not a non-empty Jobs: an
 		// include contributing only variables legitimately has none.
@@ -143,6 +170,23 @@ func DeriveIncludeJobs(req IncludeJobsRequest) ([]IncludeJobs, error) {
 				jobs = []string{}
 			}
 			out[i] = IncludeJobs{Jobs: jobs, Known: true}
+			continue
+		}
+
+		// The host that served this configuration owns the attribution that
+		// belongs to it, and served this include without it. Resolving the
+		// include here is not a second chance at the same answer: the run
+		// this path exists for is a pipeline job whose token reaches its own
+		// project and nothing else, so the config-merge request answers 401
+		// and the attribution ends exactly as unknown as it started - after
+		// a call nobody asked for and an error nobody can act on. Record the
+		// gap instead, and let the controls that need it abstain.
+		//
+		// A standalone run keeps the fallback in full: there the CLI is the
+		// only one who could have asked.
+		if req.Conf != nil && req.Conf.PlatformRun.Engaged() {
+			lInclude.Debug("Include served without its job attribution; the controls that need it are not evaluable")
+			out[i] = IncludeJobs{Known: false, ObservationMissing: true}
 			continue
 		}
 
@@ -163,6 +207,71 @@ func DeriveIncludeJobs(req IncludeJobsRequest) ([]IncludeJobs, error) {
 		out[i] = IncludeJobs{Jobs: jobs, Known: true}
 	}
 	return out, nil
+}
+
+// specIncludeLocalPaths returns the local file paths a raw configuration
+// loads through `spec:include` (#471), normalized with
+// normalizeLocalIncludePath so they compare equal to the merged response's
+// include locations. The raw `spec` is kept as a generic yaml value
+// (GitlabCIConf.Spec, first document wins in a multi-document file), so
+// this walks it defensively: a missing or oddly shaped spec yields an
+// empty set, and every include is then handled exactly as before.
+//
+// Only `local:` entries (and bare string entries, which GitLab reads as
+// local paths) are recognized. A spec:include of another type is left to
+// the ordinary path: it is not the reported shape, and guessing at how
+// GitLab would list it in the merged response is worse than one spurious
+// merge call.
+func specIncludeLocalPaths(raw *GitlabCIConf) map[string]bool {
+	out := map[string]bool{}
+	if raw == nil || raw.Spec == nil {
+		return out
+	}
+	spec := asStringKeyedMap(raw.Spec)
+	entries, ok := spec["include"].([]interface{})
+	if !ok {
+		return out
+	}
+	for _, entry := range entries {
+		switch e := entry.(type) {
+		case string:
+			out[normalizeLocalIncludePath(e)] = true
+		default:
+			if local, ok := asStringKeyedMap(e)["local"].(string); ok {
+				out[normalizeLocalIncludePath(local)] = true
+			}
+		}
+	}
+	return out
+}
+
+// normalizeLocalIncludePath makes a `local:` include path comparable across
+// the two places it appears: the raw file, where GitLab accepts an optional
+// leading "/", and the merged response, where the location is served
+// without it.
+func normalizeLocalIncludePath(p string) string {
+	return strings.TrimPrefix(strings.TrimSpace(p), "/")
+}
+
+// asStringKeyedMap reads a generic yaml mapping whichever map type the
+// decoder produced (yaml.v2 yields map[interface{}]interface{}; a JSON or
+// yaml.v3 round-trip yields map[string]interface{}). Anything else reads
+// as an empty map.
+func asStringKeyedMap(v interface{}) map[string]interface{} {
+	switch m := v.(type) {
+	case map[string]interface{}:
+		return m
+	case map[interface{}]interface{}:
+		out := make(map[string]interface{}, len(m))
+		for k, val := range m {
+			if ks, ok := k.(string); ok {
+				out[ks] = val
+			}
+		}
+		return out
+	default:
+		return map[string]interface{}{}
+	}
 }
 
 // includeOriginHash is the key an include's inputs are stored under.

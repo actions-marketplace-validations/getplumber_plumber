@@ -17,18 +17,24 @@
 #     org/user as the scanned repository (input.pipeline.projectPath).
 #     An org's own actions are already inside its trust boundary.
 #   input.config.githubActionMustComeFromAuthorizedSources.trustedGithubActions
-#     Allowlist of `owner/repo` (exact) or `owner/*` (whole-org wildcard).
+#     Allowlist of `owner/repo` (exact) or `owner/*` (whole-org wildcard),
+#     matched case-insensitively like the official owners.
 #   input.config.githubActionMustComeFromAuthorizedSources.minimumStars
 #     When > 0, trust any action whose upstream repo has >= this many
 #     stars. Driven by collect-time API metadata; when the star count is
 #     unknown the reference falls back to the allowlist rather than
 #     being flagged on missing data.
 #
-# Local actions (`./…`, `/…`) and docker-image refs (`docker://…`) live
-# outside this trust model and are always exempt.
+# Local actions (`./…`, `/…`, or the `$/…` form some workflows write the
+# same path in), references to the scanned repository itself by its
+# canonical owner/repo (input.pipeline.projectPath, compared
+# case-insensitively), and docker-image refs (`docker://…`) live outside
+# this trust model and are always exempt.
 package action_authorized_sources
 
 import rego.v1
+import data.lib.location
+import data.lib.provenance
 
 # Step-level actions (`jobs.<id>.steps[].uses`).
 deny contains finding if {
@@ -38,14 +44,14 @@ deny contains finding if {
 	action := job.uses[j]
 	_is_external(action.uses)
 	not _authorized(action)
-	finding := {
+	finding := object.union({
 		"code":     "ISSUE-713",
 		"severity": "high",
-		"message":  sprintf("job %q references action %q from an unauthorized source — restrict actions to authorized owners (actions/*, github/*), an explicit allowlist, or a minimum-stars threshold", [job.name, action.uses]),
+		"message":  provenance.message(sprintf("job %q references action %q from an unauthorized source \u2014 restrict actions to authorized owners (actions/*, github/*), an explicit allowlist, or a minimum-stars threshold", [job.name, action.uses]), action),
 		"job":      job.name,
 		"uses":     action.uses,
 		"line":     object.get(action, "line", 0),
-	}
+	}, provenance.fields(action))
 }
 
 # Job-level reusable-workflow calls (`jobs.<id>.uses:
@@ -59,13 +65,14 @@ deny contains finding if {
 	use != ""
 	_is_external(use)
 	not _authorized({"uses": use})
-	finding := {
+	finding := object.union({
 		"code":     "ISSUE-713",
 		"severity": "high",
-		"message":  sprintf("job %q calls reusable workflow %q from an unauthorized source — restrict to authorized owners (actions/*, github/*) or an explicit allowlist", [job.name, use]),
+		"message":  provenance.message(sprintf("job %q calls reusable workflow %q from an unauthorized source \u2014 restrict to authorized owners (actions/*, github/*) or an explicit allowlist", [job.name, use]), job),
 		"job":      job.name,
 		"uses":     use,
-	}
+		"line":     location.key_line(job, ["uses"]),
+	}, provenance.fields(job))
 }
 
 # An action is authorized when ANY trust condition holds.
@@ -77,11 +84,12 @@ _authorized(action) if _in_allowlist(action.uses)
 
 _authorized(action) if _has_enough_stars(action)
 
-# First-party GitHub-owned actions, when the user trusts them.
+# First-party GitHub-owned actions, when the user trusts them. Owner
+# comparison is case-insensitive, as GitHub resolves it.
 _is_official(uses) if {
 	input.config.githubActionMustComeFromAuthorizedSources.trustGithubOfficialActions == true
 	owner := _owner_of(uses)
-	owner in {"actions", "github"}
+	lower(owner) in {"actions", "github"}
 }
 
 # Same-org actions: trust an action whose owner is the org/user that
@@ -100,10 +108,12 @@ _is_same_org(uses) if {
 # Allowlist match. Patterns are matched against `owner/repo` with `/` as
 # a glob delimiter, so `owner/*` trusts a whole org and `owner/repo`
 # matches exactly. Path-scoped composite refs (`owner/repo/path@ref`)
-# collapse to `owner/repo` before matching.
+# collapse to `owner/repo` before matching. Both sides are lowered:
+# GitHub resolves the owner and repository without regard to case, and
+# the subject never carries a path or a ref (#623).
 _in_allowlist(uses) if {
 	some pattern in input.config.githubActionMustComeFromAuthorizedSources.trustedGithubActions
-	glob.match(pattern, ["/"], _owner_repo_of(uses))
+	glob.match(lower(pattern), ["/"], lower(_owner_repo_of(uses)))
 }
 
 # Minimum-stars floor. Abstains when the threshold is 0 (disabled) or
@@ -119,6 +129,7 @@ _has_enough_stars(action) if {
 # carrying a parseable owner/repo.
 _is_external(uses) if {
 	not _is_local(uses)
+	not _is_own_repo(uses)
 	not startswith(uses, "docker://")
 	_owner_repo_of(uses) != ""
 }
@@ -126,6 +137,18 @@ _is_external(uses) if {
 _is_local(uses) if startswith(uses, "./")
 
 _is_local(uses) if startswith(uses, "/")
+
+_is_local(uses) if startswith(uses, "$/")
+
+# _is_own_repo: the reference names the scanned repository itself
+# (`owner/repo[/path]@ref`), which changes only with a commit there.
+# Abstains when projectPath is unknown, so it never grants trust on
+# missing data.
+_is_own_repo(uses) if {
+	own := lower(object.get(input.pipeline, "projectPath", ""))
+	own != ""
+	lower(_owner_repo_of(uses)) == own
+}
 
 # _strip_ref drops the `@ref` suffix, leaving `owner/repo[/path]`.
 _strip_ref(uses) := head if {

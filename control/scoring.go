@@ -4,6 +4,7 @@ import (
 	"math"
 	"sort"
 
+	"github.com/getplumber/plumber/finding/identity"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 )
 
@@ -64,8 +65,41 @@ type PlumberScoreResult struct {
 
 	// Losses is a per-severity rollup of capped per-code losses.
 	Losses []SeverityLoss `json:"losses"`
-	// CodeLosses is the per-code breakdown that drives the score in scoring-v3.
+	// CodeLosses is the per-code breakdown that drives the score in scoring-v3;
+	// under scoring-v4 it lists the other findings per code, each code's
+	// CappedLoss its share of the capped bucket.
 	CodeLosses []CodeLoss `json:"codeLosses"`
+
+	// The fields below are scoring-v4 only (ComputePlumberScoreV4): all
+	// omitempty, and left empty by scoring-v3's ComputePlumberScore.
+
+	// Paths is the assembled attack-path set scoring-v4 priced.
+	Paths []AttackPath `json:"paths,omitempty"`
+	// PathLosses is the attack-path bucket, one entry per tier present.
+	PathLosses []PathLoss `json:"pathLosses,omitempty"`
+	// OtherFindings is the other-findings bucket, nil when every live
+	// finding is consumed by a path.
+	OtherFindings *OtherFindingsLoss `json:"otherFindings,omitempty"`
+	// FloorApplied and FloorPoints are kept for the consumers that read
+	// them and are never set: the contextual score has no floor, its nested
+	// caps keep a run with no Critical item at 31 or more, with no High at
+	// 51 or more, with no Medium at 71 or more.
+	FloorApplied bool    `json:"floorApplied,omitempty"`
+	FloorPoints  float64 `json:"floorPoints,omitempty"`
+	// CriticalPaths is how many assembled paths are Tier Critical; > 0 is
+	// what drives scoring-v4's own Critical malus (CriticalMalusApplied),
+	// a gate alone never does.
+	CriticalPaths int `json:"criticalPaths,omitempty"`
+	// PathCounts is how many assembled paths each tier holds, keyed
+	// critical/high/medium/low, non-zero tiers only (spec section 4: the
+	// PBOM carries it); nil when no path assembled.
+	PathCounts map[string]int `json:"pathCounts,omitempty"`
+	// Situation is the situation facts as text (SituationText): visibility,
+	// the default branch, the jobs. Empty under scoring-v3.
+	Situation string `json:"situation,omitempty"`
+	// BestFix is the single highest-value fix ScoreV4WithExplanations found
+	// among the run's non-dismissed findings, nil when none gains points.
+	BestFix *BestFix `json:"bestFix,omitempty"`
 }
 
 // forEachIssueCode invokes fn for every issue code emitted by the
@@ -79,6 +113,13 @@ func forEachIssueCode(result *AnalysisResult, fn func(ErrorCode)) {
 		return
 	}
 	for _, f := range result.Findings {
+		if f.Dismissed {
+			// #447: out of the score like not_evaluable, never counted as a
+			// live occurrence. The single skip here is what keeps every
+			// reader of forEachIssueCode (AggregateIssueCodeCounts,
+			// CriticalIssueCodesSorted, and any future one) in agreement.
+			continue
+		}
 		fn(ErrorCode(f.Code))
 	}
 }
@@ -103,14 +144,57 @@ func SeverityCountsFromIssueCodes(codes []ErrorCode) SeverityCounts {
 	return c
 }
 
-// AggregateIssueCodeCounts walks analysis issues and counts occurrences per ErrorCode.
+// codeCountsForFindings counts one occurrence per distinct identity per code
+// (row 41): two findings that share a platform identity, the hash
+// identity.PlatformHash derives from a finding's IdentityInput and the very
+// key control.MarkDismissed matches served dismissals against (#447), count
+// once, so the CLI's own score and the platform's recompute over the same
+// findings never disagree about how many occurrences a code has. A finding
+// with no identity (a codeless entry, where PlatformHash reports !ok) has
+// nothing to dedupe against and counts on its own, once per entry. Dismissed
+// findings are skipped before the identity check, same as forEachIssueCode.
+//
+// Both the run-level score (AggregateIssueCodeCounts) and the per-policy
+// score (control/lanes.go's ReEvaluateForConfig) read this one function, so
+// the two counting rules cannot drift the way two separately maintained
+// loops eventually would.
+func codeCountsForFindings(findings []opaengine.Finding) map[ErrorCode]int {
+	out := map[ErrorCode]int{}
+	seen := map[ErrorCode]map[string]struct{}{}
+	for _, f := range findings {
+		if f.Dismissed {
+			continue
+		}
+		code := ErrorCode(f.Code)
+		hash, _, ok := identity.PlatformHash(f.IdentityInput())
+		if !ok {
+			// Codeless: no identity to dedupe against, count the entry itself.
+			out[code]++
+			continue
+		}
+		set, exists := seen[code]
+		if !exists {
+			set = map[string]struct{}{}
+			seen[code] = set
+		}
+		if _, dup := set[hash]; dup {
+			continue
+		}
+		set[hash] = struct{}{}
+		out[code]++
+	}
+	return out
+}
+
+// AggregateIssueCodeCounts walks analysis issues and counts occurrences per ErrorCode,
+// one per distinct identity (row 41): duplicate occurrences of the same finding
+// identity count once, matching the platform's own recompute over the same findings.
 // This is the input expected by ComputePlumberScore in scoring-v3 (per-code caps).
 func AggregateIssueCodeCounts(result *AnalysisResult) map[ErrorCode]int {
-	out := map[ErrorCode]int{}
-	forEachIssueCode(result, func(code ErrorCode) {
-		out[code]++
-	})
-	return out
+	if result == nil {
+		return map[ErrorCode]int{}
+	}
+	return codeCountsForFindings(result.Findings)
 }
 
 // CriticalIssueCodesSorted returns unique Critical-level issue codes present in the analysis, sorted.
@@ -171,7 +255,7 @@ func scoreSeveritySpecs() map[IssueSeverity]severitySpec {
 // Raw points are 100 minus the sum of capped per-code losses. When at least
 // one Critical issue is present, final points are capped at 30 (Critical
 // malus), forcing the letter score into the E band. The A–E letter is read
-// from final points using the thresholds in scoreLetterFromPoints.
+// from final points using the thresholds in ScoreLetterFromPoints.
 func ComputePlumberScore(codeCounts map[ErrorCode]int) PlumberScoreResult {
 	specs := scoreSeveritySpecs()
 
@@ -271,7 +355,7 @@ func ComputePlumberScore(codeCounts map[ErrorCode]int) PlumberScoreResult {
 		final = math.Min(raw, maxPointsWithCritical)
 	}
 	out.FinalPoints = final
-	out.Score = scoreLetterFromPoints(out.FinalPoints)
+	out.Score = ScoreLetterFromPoints(out.FinalPoints)
 
 	return out
 }
@@ -295,7 +379,8 @@ func ScoreLetterRank(letter string) int {
 	}
 }
 
-func scoreLetterFromPoints(finalPoints float64) string {
+// ScoreLetterFromPoints is the scoring-v3 letter band (A>=90, B>=71, C>=51, D>=31, else E) over FINAL points. Exported for the platform, which derives an aggregate's letter through this one table.
+func ScoreLetterFromPoints(finalPoints float64) string {
 	switch {
 	case finalPoints >= 90:
 		return "A"
@@ -327,21 +412,54 @@ func FindingsByControl(findings []opaengine.Finding) map[string][]opaengine.Find
 	return out
 }
 
+// ScoreLetterMeaningFor returns the letter's description under the formula
+// that produced it (profileID). No scoring-v4 legend asserts a number or
+// kind of paths: a report can land on any letter through other findings
+// alone, with no path at all, so A to D speak only of exposure. E is the
+// one exception, because it is true of every E: criticalPaths (the run's
+// PlumberScoreResult.CriticalPaths) says whether at least one assembled
+// path is Tier Critical, in which case the legend names it; otherwise
+// (two Critical gates and no path, say) it falls back to the accumulated-
+// losses wording. Any other profile keeps ScoreLetterMeaning, the previous
+// per-issue wording, and ignores criticalPaths.
+func ScoreLetterMeaningFor(profileID, letter string, criticalPaths int) string {
+	if profileID != PlumberScoreProfileIDV4 {
+		return ScoreLetterMeaning(letter)
+	}
+	switch letter {
+	case "A":
+		return "Excellent: no significant exposure found"
+	case "B":
+		return "Good: minor exposure"
+	case "C":
+		return "Moderate: exposure worth fixing"
+	case "D":
+		return "Poor: significant accumulated exposure"
+	case "E":
+		if criticalPaths > 0 {
+			return "Critical: a Critical attack path remains"
+		}
+		return "Critical: heavy accumulated losses"
+	default:
+		return ""
+	}
+}
+
 // ScoreLetterMeaning returns a short human-readable description of what a
 // letter score implies about the pipeline. It is used by CLI banners,
 // merge request comments, and documentation so wording stays consistent.
 func ScoreLetterMeaning(letter string) string {
 	switch letter {
 	case "A":
-		return "Excellent — very low risk, clean pipeline"
+		return "Excellent: very low risk, clean pipeline"
 	case "B":
-		return "Good — a few Low/Medium issues"
+		return "Good: a few Low or Medium findings"
 	case "C":
-		return "Moderate — Medium issues or accumulating Low findings, worth fixing"
+		return "Moderate: Medium findings or accumulating Low findings, worth fixing"
 	case "D":
-		return "Poor — High-severity issues impacting the pipeline"
+		return "Poor: High-severity findings impacting the pipeline"
 	case "E":
-		return "Critical — at least one Critical issue or heavy accumulated losses"
+		return "Critical: at least one Critical finding or heavy accumulated losses"
 	default:
 		return ""
 	}

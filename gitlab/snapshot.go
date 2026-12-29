@@ -90,11 +90,11 @@ const snapshotScopeProject = "project"
 // always has. It is never false merely because a lane is empty: once the
 // platform has answered, its answer is the lane, including "nothing here".
 //
-// MRSettings is deliberately left nil. It is the project payload's merge
-// settings (mergeRequestSettingsMustBeCompliant / ISSUE-506) and the
-// snapshot contract carries no project_details lane, so there is nothing
-// honest to put there. control.controlsWithNoPlatformLane records that as
-// lane_not_served rather than letting the control abstain unexplained.
+// MRSettings comes from the project_details lane, which carries the
+// project payload's merge settings (mergeRequestSettingsMustBeCompliant /
+// ISSUE-506) since 2026-08-28. It stays nil when that lane is absent,
+// degraded, or predates the merge settings - see mrSettingsFromSnapshot for
+// why a partial lane is treated as no lane at all.
 func ProtectionFromSnapshot(run *platform.RunContext) (*GitlabProtectionAnalysisData, bool) {
 	if !run.Engaged() {
 		return nil, false
@@ -143,6 +143,201 @@ func ProtectionFromSnapshot(run *platform.RunContext) (*GitlabProtectionAnalysis
 	// failed one must not be scored at all.
 	data.MRApprovalRulesKnown = !run.LaneDegraded(platform.DegradedFieldMrApprovals)
 
+	// A degraded project_details lane could not be collected, so nothing
+	// about the project's merge settings is known and a nil MRSettings is
+	// the honest answer: StatusFor already reads it as not_evaluable, the
+	// same verdict a failed project fetch produces in standalone mode.
+	if !run.LaneDegraded(platform.DegradedFieldProjectDetails) {
+		data.MRSettings = mrSettingsFromSnapshot(snap.Data.ProjectDetails)
+		// Each gate is known on its own pointer: a snapshot carrying only one
+		// still serves that one.
+		data.PipelinesMustSucceedKnown = snap.Data.ProjectDetails != nil &&
+			snap.Data.ProjectDetails.PipelinesMustSucceed != nil
+		data.AllThreadsMustBeResolvedKnown = snap.Data.ProjectDetails != nil &&
+			snap.Data.ProjectDetails.AllThreadsMustBeResolved != nil
+	}
+
+	return data, true
+}
+
+// mrSettingsFromSnapshot projects the project_details lane's eight merge
+// settings onto the glab.Project members buildMRSettings reads, or nil when
+// the lane cannot supply all eight.
+//
+// All eight or none, deliberately. The platform's stored blob carries the
+// settings as plain booleans and strings written together (2026-08-28), so
+// a nil here means the snapshot predates them and self-heals on the next
+// refresh - never that one setting is genuinely absent. What makes the
+// all-or-nothing rule necessary rather than merely tidy is the shape of
+// what they feed: ir.MRSettings has no pointer members and no absence
+// marker, so a nil copied through arrives at the ISSUE-506 rule as a real
+// `false` or "" and is compared for exact equality against the operator's
+// expectation. That fabricates a deviation on a setting nobody read, which
+// is a finding the project cannot fix. A nil MRSettings instead makes the
+// control report not_evaluable, which is what an unread project payload has
+// always produced.
+func mrSettingsFromSnapshot(details *platform.ProjectDetails) *glab.Project {
+	if details == nil {
+		return nil
+	}
+	if details.MergeMethod == nil ||
+		details.SquashOption == nil ||
+		details.MergePipelinesEnabled == nil ||
+		details.MergeTrainsEnabled == nil ||
+		details.AllowMergeOnSkippedPipeline == nil ||
+		details.ResolveOutdatedDiffDiscussions == nil ||
+		details.PrintingMergeRequestLinkEnabled == nil ||
+		details.RemoveSourceBranchAfterMerge == nil {
+		logger.Debug("platform snapshot carried a project_details lane without the merge settings; ISSUE-506 stays not evaluable rather than reading an absent setting as false")
+		return nil
+	}
+	// Only the members buildMRSettings reads are set. The rest of
+	// glab.Project stays zero on purpose: nothing else reads this value in
+	// platform mode, and filling in a plausible id or name would put
+	// invented facts one refactor away from being believed.
+	p := &glab.Project{
+		MergeMethod:                     glab.MergeMethodValue(*details.MergeMethod),
+		SquashOption:                    glab.SquashOptionValue(*details.SquashOption),
+		MergePipelinesEnabled:           *details.MergePipelinesEnabled,
+		MergeTrainsEnabled:              *details.MergeTrainsEnabled,
+		AllowMergeOnSkippedPipeline:     *details.AllowMergeOnSkippedPipeline,
+		ResolveOutdatedDiffDiscussions:  *details.ResolveOutdatedDiffDiscussions,
+		PrintingMergeRequestLinkEnabled: *details.PrintingMergeRequestLinkEnabled,
+		RemoveSourceBranchAfterMerge:    *details.RemoveSourceBranchAfterMerge,
+	}
+	// The two merge gates of 2026-12-02 are optional: a blob stored before them
+	// evaluates the eight settings above as before, and an absent gate reads
+	// false here, with the Known flag of that gate left false. The evaluator then
+	// leaves the gate out of the comparison (control.omitUnreadMergeGates) and
+	// marks the control not evaluable only when nothing deviates and a policy
+	// expects a gate this snapshot did not carry (control.markMergeGatesGap).
+	if details.PipelinesMustSucceed != nil {
+		p.OnlyAllowMergeIfPipelineSucceeds = *details.PipelinesMustSucceed
+	}
+	if details.AllThreadsMustBeResolved != nil {
+		p.OnlyAllowMergeIfAllDiscussionsAreResolved = *details.AllThreadsMustBeResolved
+	}
+	return p
+}
+
+// SecurityPolicyFromSnapshot builds the security-policy-project linkage
+// (projectMustHaveSecurityPolicySource / ISSUE-601) out of the platform's
+// snapshot, and reports whether the platform served that lane at all.
+//
+// A false second return means the run has NO linkage data: standalone mode
+// and a context that was never fetched (collect it locally, as always), and
+// - in platform mode - an absent or degraded lane, where the caller leaves
+// the collection nil and the control reports not_evaluable. The runner does
+// not fall back to GraphQL for it: a CI job token cannot read that field, so
+// the request could only spend a credential to fail.
+//
+// Known is carried VERBATIM, never upgraded. The platform's three shapes
+// each mean something different to the rule, and only one of them is a
+// verdict:
+//
+//   - Known with a linked project: the linkage exists, and the rule checks
+//     it against the configured expectation.
+//   - Known alone: the linkage was read authoritatively and nothing is
+//     linked. That is the real Critical ISSUE-601 exists to report, not an
+//     absence.
+//   - Known false: the read was not authoritative (an auth failure, a null
+//     GraphQL project, or the field being unavailable on this instance).
+//     The projection then abstains, so the control reports not_evaluable
+//     rather than certifying an unread project as linked or unlinked.
+//
+// Project is set only when Known AND an id was served. An id alongside
+// Known false is not a linkage the run may report on, and an absent id is
+// never a real project id of 0.
+func SecurityPolicyFromSnapshot(run *platform.RunContext) (*SecurityPolicyData, bool) {
+	if !run.Engaged() {
+		return nil, false
+	}
+	snap := run.Snapshot()
+	if snap.Data == nil || snap.Data.SecurityPolicyProject == nil {
+		return nil, false
+	}
+	if run.LaneDegraded(platform.DegradedFieldSecurityPolicyProject) {
+		// The platform said this collection failed. Serving Known=false
+		// would reach the same not_evaluable outcome, but saying the lane
+		// supplied nothing is the truthful one and keeps the caller's
+		// degraded handling in one place.
+		return nil, false
+	}
+	sp := snap.Data.SecurityPolicyProject
+	data := &SecurityPolicyData{Known: sp.Known}
+	if sp.Known && sp.ID != nil {
+		link := &SecurityPolicyProjectLink{ID: *sp.ID}
+		if sp.FullPath != nil {
+			link.FullPath = *sp.FullPath
+		}
+		data.Project = link
+	}
+	return data, true
+}
+
+// MembersFromSnapshot serves the members lane the platform collected, or
+// reports that it cannot. Mirrors SecurityPolicyFromSnapshot: not engaged,
+// no snapshot, an absent lane or a degraded one all answer "not served", and
+// the lane bookkeeping in control/lanes.go names which of those it was.
+func MembersFromSnapshot(run *platform.RunContext) (*GitlabMembersAnalysisData, bool) {
+	if !run.Engaged() {
+		return nil, false
+	}
+	snap := run.Snapshot()
+	if snap.Data == nil || snap.Data.Members == nil {
+		return nil, false
+	}
+	if run.LaneDegraded(platform.DegradedFieldMembers) {
+		return nil, false
+	}
+	m := snap.Data.Members
+	return &GitlabMembersAnalysisData{
+		Known: true,
+		Counts: MemberCounts{
+			Owners:      m.Owners,
+			Maintainers: m.Maintainers,
+			Developers:  m.Developers,
+			Total:       m.Total,
+		},
+	}, true
+}
+
+// TagProtectionFromSnapshot serves the tag_protection lane the platform
+// collected, or reports that it cannot. Mirrors MembersFromSnapshot: not
+// engaged, no snapshot data, an absent lane or a degraded one all answer
+// "not served", and the lane bookkeeping in control/lanes.go names which of
+// those it was.
+//
+// The platform stores the return values of FetchProjectTagProtectionData
+// unchanged, so the lane maps straight back onto GitlabTagProtectionData and
+// BuildTagProtection reads it exactly as it reads a standalone collection.
+func TagProtectionFromSnapshot(run *platform.RunContext) (*GitlabTagProtectionData, bool) {
+	if !run.Engaged() {
+		return nil, false
+	}
+	snap := run.Snapshot()
+	if snap.Data == nil || snap.Data.TagProtection == nil {
+		return nil, false
+	}
+	if run.LaneDegraded(platform.DegradedFieldTagProtection) {
+		return nil, false
+	}
+	lane := snap.Data.TagProtection
+	data := &GitlabTagProtectionData{
+		Known:         true,
+		Tags:          lane.Tags,
+		TagsTruncated: lane.TagsTruncated,
+	}
+	for _, p := range lane.Protections {
+		rule := TagProtection{Name: p.Name}
+		for _, a := range p.CreateAccessLevels {
+			rule.CreateAccessLevels = append(rule.CreateAccessLevels, BranchProtectionAccessLevel{
+				AccessLevel:            a.AccessLevel,
+				AccessLevelDescription: a.AccessLevelDescription,
+			})
+		}
+		data.Protections = append(data.Protections, rule)
+	}
 	return data, true
 }
 
@@ -282,23 +477,37 @@ func VariablesFromSnapshot(run *platform.RunContext) (*GitlabVariablesAnalysisDa
 // the pipeline would see. See DeclaredVariableNames for why each exclusion
 // is there.
 func expandableFromJobEnvironment(item snapshotVariableMeta) bool {
-	if strings.EqualFold(item.Type, snapshotVariableTypeFile) {
+	return variableExpandable(item.Type, item.Masked, item.Hidden, item.Protected, item.Environment, ciRefIsProtected())
+}
+
+// variableExpandable is the visibility rule both variable sources share: the
+// platform snapshot's metadata (names, values from the job environment) and
+// the API listing standalone mode reads. A variable's value is a sound
+// substitute for a placeholder in an image reference only when the analysed
+// job would hold exactly that value; the four exclusions are the cases where
+// it would not (see DeclaredVariableNames for the reasoning behind each).
+// refProtected says whether the ref being analysed is a protected branch or
+// tag: read from Plumber's own job environment when it runs inside the
+// pipeline, from the project's protection settings when it analyses a
+// branch over the API.
+func variableExpandable(varType string, masked, hidden, protected bool, environment string, refProtected bool) bool {
+	if strings.EqualFold(varType, snapshotVariableTypeFile) {
 		return false
 	}
-	if item.Masked || item.Hidden {
+	if masked || hidden {
 		return false
 	}
 	// GitLab withholds a protected variable unless the ref is protected, so
-	// on an unprotected ref this job never received it. A value present
-	// under that name came from somewhere else - an ENV line in Plumber's
-	// own container image is the likely source, where names like VERSION or
-	// LANG are ordinary - and using it would judge a job against a value it
-	// is specifically not entitled to see.
-	if item.Protected && !ciRefIsProtected() {
+	// on an unprotected ref the analysed job never receives it. Inside the
+	// pipeline, a value present under that name came from somewhere else -
+	// an ENV line in Plumber's own container image is the likely source,
+	// where names like VERSION or LANG are ordinary - and using it would
+	// judge a job against a value it is specifically not entitled to see.
+	if protected && !refProtected {
 		return false
 	}
 	// An absent scope is the default, which is every environment.
-	if scope := strings.TrimSpace(item.Environment); scope != "" && scope != snapshotEnvironmentScopeAll {
+	if scope := strings.TrimSpace(environment); scope != "" && scope != snapshotEnvironmentScopeAll {
 		return false
 	}
 	return true

@@ -2,6 +2,7 @@ package gitlab
 
 import (
 	"fmt"
+	"golang.org/x/oauth2"
 	"io"
 	"net/http"
 	"regexp"
@@ -19,13 +20,13 @@ const (
 )
 
 // GetNewGitlabClient returns a new GitLab client for API requests
-func GetNewGitlabClient(token string, instanceUrl string, conf *configuration.Configuration) (*gitlab.Client, error) {
+func GetNewGitlabClient(token string, instanceURL string, conf *configuration.Configuration) (*gitlab.Client, error) {
 	l := logger.WithFields(logrus.Fields{
 		"action": "GetNewGitlabClient",
 	})
 
 	// Sanitize the instance URL to remove any trailing slashes
-	sanitizedInstance := strings.TrimSuffix(instanceUrl, "/")
+	sanitizedInstance := strings.TrimSuffix(instanceURL, "/")
 
 	// Use the host-injected client when present (ADR-0021 rule J: one shared,
 	// rate-limited/cached client per provider+instance); otherwise build the
@@ -51,7 +52,7 @@ func GetNewGitlabClient(token string, instanceUrl string, conf *configuration.Co
 		}
 	} else {
 		// OAuth Token
-		client, err = gitlab.NewOAuthClient(token, gitlab.WithHTTPClient(httpClient), gitlab.WithBaseURL(sanitizedInstance)) //nolint:staticcheck // requires library upgrade to replace deprecated API
+		client, err = gitlab.NewAuthSourceClient(gitlab.OAuthTokenSource{TokenSource: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})}, gitlab.WithHTTPClient(httpClient), gitlab.WithBaseURL(sanitizedInstance))
 		if err != nil {
 			l.WithError(err).Error("Failed to create GitLab OAuth client")
 			return nil, err
@@ -79,14 +80,32 @@ func GetGraphQLClient(url string, conf *configuration.Configuration) *graphql.Cl
 	// Initialize the GraphQL client
 	client := graphql.NewClient(url, graphql.WithHTTPClient(guardGraphQLStatus(httpClient)))
 
-	// Optionally add logging for debugging GraphQL queries
-	// Mask sensitive data like Authorization headers
+	// Debug logging of the GraphQL exchange: the request side only, with
+	// the Authorization header masked. See graphqlDebugLine.
 	client.Log = func(s string) {
-		masked := maskSensitiveData(s)
-		logrus.WithField("context", "GraphQL").Debug(masked)
+		if line, keep := graphqlDebugLine(s); keep {
+			logrus.WithField("context", "GraphQL").Debug(line)
+		}
 	}
 
 	return client
+}
+
+// graphqlResponsePrefix is how the GraphQL client marks the lines it logs
+// for a response body (requests are logged with ">>").
+const graphqlResponsePrefix = "<<"
+
+// graphqlDebugLine decides what the GraphQL client's log hook forwards. The
+// request side (query, variables, headers) is kept, masked, because it says
+// which call ran. The response body is dropped: the caller unmarshals it and
+// whatever matters from it is already in the report, so echoing it only
+// duplicated the report into the log at full size, once per page of every
+// query.
+func graphqlDebugLine(s string) (string, bool) {
+	if strings.HasPrefix(strings.TrimSpace(s), graphqlResponsePrefix) {
+		return "", false
+	}
+	return maskSensitiveData(s), true
 }
 
 // maskSensitiveData masks sensitive information in log strings

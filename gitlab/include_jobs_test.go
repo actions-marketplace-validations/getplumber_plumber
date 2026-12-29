@@ -13,7 +13,7 @@ import (
 )
 
 // loopOriginHash is the origin loop's hash computation, transcribed from
-// dataCollectionGitlabPipelineOrigin.go. It exists so the test can compare the
+// collect_pipeline_origin.go. It exists so the test can compare the
 // exported path against the in-place one rather than against a constant: a
 // constant only catches a change to includeOriginHash, and the failure mode
 // that matters is the two DRIFTING.
@@ -255,5 +255,40 @@ func TestDeriveIncludeJobsStillDetectsGenuineNesting(t *testing.T) {
 	}
 	if !got[0].Nested {
 		t.Fatal("a genuinely different project is still nested")
+	}
+}
+
+// TestDeriveIncludeJobs_Linked_MissingObservationNeverDials pins the rule
+// for a run whose configuration came from the platform: attribution is the
+// platform's lane, and an include served without it is an unanswered
+// question, not a request to make.
+//
+// The fallback resolve is a config-merge call, which a pipeline running on a
+// branch nobody onboarded cannot make: it has no token for it, so the call
+// answers 401, prints an error naming an API the operator never asked the
+// job to reach, and leaves the attribution exactly as unknown as before.
+// Recording the gap costs the same verdict and none of the noise.
+func TestDeriveIncludeJobs_Linked_MissingObservationNeverDials(t *testing.T) {
+	srv := refusingServer(t)
+	conf := linkedConf(srv.URL)
+
+	got, err := DeriveIncludeJobs(IncludeJobsRequest{
+		Includes: []MergedCIConfResponseInclude{
+			// Served by the platform, but without jobs_known: the
+			// attribution never came with it.
+			{Location: "gitlab.com/vendor/comp/build@1.0.0", Type: glOriginComponent, ContextProject: "my/project"},
+		},
+		ProjectPath: "my/project",
+		APIURL:      srv.URL,
+		Conf:        conf,
+	})
+	if err != nil {
+		t.Fatalf("derive: %v", err)
+	}
+	if got[0].Known {
+		t.Fatal("an include served without its attribution is unknown, not an include that contributed nothing")
+	}
+	if !got[0].ObservationMissing {
+		t.Fatal("the caller must be able to tell an unserved attribution from an include this run could not resolve")
 	}
 }

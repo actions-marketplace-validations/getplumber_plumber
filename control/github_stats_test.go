@@ -1,6 +1,7 @@
 package control
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/getplumber/plumber/configuration"
@@ -106,6 +107,66 @@ func TestAggregate_UppercaseShaCountsAsPinned(t *testing.T) {
 	}
 }
 
+// TestAggregate_TrustedOwnersIgnoreCase locks the action-pinning counter
+// to _is_trusted_owner in action_unpinned.rego, which compares the owner
+// without regard to case (#623): `Actions/checkout@v4` is a trusted
+// owner's reference and stays out of the counted refs.
+func TestAggregate_TrustedOwnersIgnoreCase(t *testing.T) {
+	pipeline := &ir.NormalizedPipeline{
+		Jobs: []ir.Job{
+			{
+				Name: "build",
+				Uses: []ir.Action{
+					{Uses: "Actions/checkout@v4"},
+					{Uses: "someowner/somerepo@v4"}, // the only third-party ref
+				},
+			},
+		},
+	}
+	pc := &configuration.PlumberConfig{GitHub: &configuration.ProviderConfig{}}
+	stats := AggregateGitHubStats(pipeline, pc)
+
+	if stats.ActionRefsTotal != 1 || stats.ActionRefsUnpinned != 1 {
+		t.Fatalf("ActionRefsTotal = %d, ActionRefsUnpinned = %d, want 1 and 1 (Actions/ is the trusted owner actions)", stats.ActionRefsTotal, stats.ActionRefsUnpinned)
+	}
+}
+
+// TestAggregate_TrustedOwnersMatchLikeRego locks the counter to the
+// entry forms _is_trusted_owner accepts: an owner, `owner/repo` or a
+// deeper path, the owner and repository compared without regard to
+// case, a path below them exactly (#623).
+func TestAggregate_TrustedOwnersMatchLikeRego(t *testing.T) {
+	pipeline := &ir.NormalizedPipeline{
+		Jobs: []ir.Job{
+			{
+				Name: "build",
+				Uses: []ir.Action{
+					{Uses: "myorg/x@v1"},         // under MyOrg
+					{Uses: "ACME/Deploy/sub@v1"}, // under acme/deploy
+					{Uses: "acme/deploy@v1"},     // the entry itself: nothing below it
+					{Uses: "Tools/Kit/lib/a@v1"}, // under tools/kit/lib
+					{Uses: "tools/kit/Lib/a@v1"}, // path differs in case
+					{Uses: "other/thing@v1"},     // not trusted
+				},
+			},
+		},
+	}
+	pc := &configuration.PlumberConfig{
+		GitHub: &configuration.ProviderConfig{
+			Controls: configuration.ControlsConfig{
+				ActionsMustBePinnedByCommitSha: &configuration.ActionsPinnedByShaControlConfig{
+					TrustedOwners: []string{"MyOrg", "acme/deploy", "tools/kit/lib"},
+				},
+			},
+		},
+	}
+	stats := AggregateGitHubStats(pipeline, pc)
+
+	if stats.ActionRefsTotal != 3 {
+		t.Fatalf("ActionRefsTotal = %d, want 3 (acme/deploy@v1, tools/kit/Lib/a@v1, other/thing@v1)", stats.ActionRefsTotal)
+	}
+}
+
 // TestAggregate_ActionRefsAbsentUpstreamCounter locks the ISSUE-707
 // "Impostor Refs Found" metric to what the rego actually flags. The
 // counter is deliberately guarded by isShaPinned — unlike its sibling
@@ -145,6 +206,29 @@ func TestAggregate_ActionRefsAbsentUpstreamCounter(t *testing.T) {
 	}
 }
 
+// TestAggregate_WorkflowFilesInvalidCountsInvalidWorkflows pins the
+// ISSUE-423 denominator (#517): the metric mirrors
+// len(pipeline.InvalidWorkflows) exactly, regardless of config.
+func TestAggregate_WorkflowFilesInvalidCountsInvalidWorkflows(t *testing.T) {
+	pc := &configuration.PlumberConfig{GitHub: &configuration.ProviderConfig{}}
+
+	pipeline := &ir.NormalizedPipeline{Provider: ir.ProviderGitHub}
+	if s := AggregateGitHubStats(pipeline, pc); s.WorkflowFilesInvalid != 0 {
+		t.Fatalf("no invalid workflows -> 0, got %d", s.WorkflowFilesInvalid)
+	}
+
+	pipeline = &ir.NormalizedPipeline{
+		Provider: ir.ProviderGitHub,
+		InvalidWorkflows: []ir.InvalidWorkflow{
+			{Path: ".github/workflows/anchor-aliases.yml", Error: "yaml: unknown anchor 'checkout_with' referenced"},
+			{Path: ".github/workflows/duplicate-key.yml", Error: "yaml: mapping key already defined"},
+		},
+	}
+	if s := AggregateGitHubStats(pipeline, pc); s.WorkflowFilesInvalid != 2 {
+		t.Fatalf("2 invalid workflows -> 2, got %d", s.WorkflowFilesInvalid)
+	}
+}
+
 // TestDangerousTriggerMetricFollowsFindings locks the
 // workflowsWithDangerousTrigger metric to the ISSUE-802 findings the rule
 // actually emits, rather than a structural scan of trigger names. The
@@ -172,5 +256,144 @@ func TestDangerousTriggerMetricFollowsFindings(t *testing.T) {
 	ApplyGitHubFindingCounts(s, findings)
 	if s.WorkflowsWithDangerousTrigger != 2 {
 		t.Fatalf("expected 2 distinct flagged workflows, got %d", s.WorkflowsWithDangerousTrigger)
+	}
+}
+
+// TestAggregate_ExemptImagesLeaveTheImageCounts pins the image counters to
+// the rules on exemptImages: an exempt image (exemptImages entry on a
+// forbidden tag) raises neither ISSUE-102 nor ISSUE-103, so it must count
+// neither as using a forbidden tag nor as not pinned, and is listed in
+// ImagesExempted. The same image on an allowed tag is counted as usual.
+func TestAggregate_ExemptImagesLeaveTheImageCounts(t *testing.T) {
+	pipeline := &ir.NormalizedPipeline{Jobs: []ir.Job{
+		{Name: "report", Image: &ir.Image{Name: "ghcr.io/my-org/report-tool", Tag: "latest"}},
+		{Name: "report-again", Image: &ir.Image{Name: "ghcr.io/my-org/report-tool", Tag: "latest"}},
+		{Name: "hub", Image: &ir.Image{Name: "docker.io/library/debian", Tag: "dev"}},
+		// Exempt image on an allowed tag: not exempt, not pinned.
+		{Name: "versioned", Image: &ir.Image{Name: "debian", Tag: "12"}},
+		// The GitHub collector keeps the tag inside the name when a digest
+		// follows it; the digest plays no part in the exemption.
+		{Name: "pinned", Image: &ir.Image{Name: "debian:latest", Digest: "sha256:5bc3287b25407c965a30f38e32603dc253a3869e1b12a21ac09bfc27fd8b13ce"}},
+		{Name: "deploy", Image: &ir.Image{Name: "alpine", Tag: "latest"},
+			Services: []ir.Image{{Name: "debian", Tag: "latest"}}},
+	}}
+	pc := &configuration.PlumberConfig{GitHub: &configuration.ProviderConfig{Controls: configuration.ControlsConfig{
+		ContainerImageMustNotUseForbiddenTags: &configuration.ImageForbiddenTagsControlConfig{
+			Tags:         []string{"latest", "dev"},
+			ExemptImages: []string{"ghcr.io/my-org/report-tool", "debian"},
+		},
+	}}}
+
+	s := AggregateGitHubStats(pipeline, pc)
+	if s.ImagesTotal != 7 {
+		t.Errorf("ImagesTotal = %d, want 7", s.ImagesTotal)
+	}
+	if s.ImagesUsingForbidden != 1 {
+		t.Errorf("ImagesUsingForbidden = %d, want 1 (alpine only)", s.ImagesUsingForbidden)
+	}
+	if s.ImagesPinnedByDigest != 1 {
+		t.Errorf("ImagesPinnedByDigest = %d, want 1", s.ImagesPinnedByDigest)
+	}
+	if s.ImagesExemptUnpinned != 4 {
+		t.Errorf("ImagesExemptUnpinned = %d, want 4", s.ImagesExemptUnpinned)
+	}
+	if notPinned := s.ImagesTotal - s.ImagesPinnedByDigest - s.ImagesExemptUnpinned; notPinned != 2 {
+		t.Errorf("not pinned = %d, want 2 (alpine and debian:12)", notPinned)
+	}
+	want := []string{
+		"ghcr.io/my-org/report-tool:latest",
+		"ghcr.io/my-org/report-tool:latest",
+		"docker.io/library/debian:dev",
+		"debian:latest@sha256:5bc3287b25407c965a30f38e32603dc253a3869e1b12a21ac09bfc27fd8b13ce",
+		"debian:latest",
+	}
+	if strings.Join(s.ImagesExempted, ",") != strings.Join(want, ",") {
+		t.Errorf("ImagesExempted = %v, want %v", s.ImagesExempted, want)
+	}
+}
+
+// TestAggregate_ExemptImagesNeedConfiguredTags: with no tags configured
+// the rules see no forbidden tag, so nothing is exempt, even though the
+// counters fall back to the default forbidden tags.
+func TestAggregate_ExemptImagesNeedConfiguredTags(t *testing.T) {
+	pipeline := &ir.NormalizedPipeline{Jobs: []ir.Job{
+		{Name: "report", Image: &ir.Image{Name: "ghcr.io/my-org/report-tool", Tag: "latest"}},
+	}}
+	pc := &configuration.PlumberConfig{GitHub: &configuration.ProviderConfig{Controls: configuration.ControlsConfig{
+		ContainerImageMustNotUseForbiddenTags: &configuration.ImageForbiddenTagsControlConfig{
+			ExemptImages: []string{"ghcr.io/my-org/report-tool"},
+		},
+	}}}
+
+	s := AggregateGitHubStats(pipeline, pc)
+	if len(s.ImagesExempted) != 0 || s.ImagesExemptUnpinned != 0 {
+		t.Errorf("exempted %v (%d unpinned), want nothing", s.ImagesExempted, s.ImagesExemptUnpinned)
+	}
+}
+
+// TestAggregate_CacheWriteExemptionsListTheAcceptedRisk pins
+// CacheWriteExempted to the rule: an exempted job (its workflow file on
+// exemptWorkflows, or itself on exemptJobs) is listed only when ISSUE-705
+// would have flagged it, granted cache write on an untrusted trigger, its
+// own or a caller's for a reusable workflow. An exempted job that grants
+// nothing, or runs only on safe triggers, has no risk to accept.
+func TestAggregate_CacheWriteExemptionsListTheAcceptedRisk(t *testing.T) {
+	write := &ir.CacheModeDecl{Value: "write", Effective: "write", Line: 5, Level: "job"}
+	read := &ir.CacheModeDecl{Value: "read", Effective: "read", Line: 5, Level: "job"}
+	pipeline := &ir.NormalizedPipeline{Jobs: []ir.Job{
+		{Name: "triage/label", OriginFile: ".github/workflows/triage.yml", Triggers: []string{"issue_comment"}, CacheMode: write},
+		{Name: "triage/greet", OriginFile: ".github/workflows/triage.yml", Triggers: []string{"issue_comment"}, CacheMode: read},
+		{Name: "ci/warm", OriginFile: ".github/workflows/ci.yml", Triggers: []string{"pull_request_target"}, CacheMode: write},
+		{Name: "ci/build", OriginFile: ".github/workflows/ci.yml", Triggers: []string{"pull_request_target"}, CacheMode: write},
+		{Name: "bot/push", OriginFile: ".github/workflows/bot.yml", Triggers: []string{"push"}, CacheMode: write},
+		{Name: "warm/warm", OriginFile: ".github/workflows/warm.yml", Triggers: []string{"workflow_call"}, CacheMode: write,
+			Callers: []ir.ReusableCaller{{Job: "caller/call", Triggers: []string{"workflow_run"}}}},
+	}}
+	pc := &configuration.PlumberConfig{GitHub: &configuration.ProviderConfig{Controls: configuration.ControlsConfig{
+		UntrustedTriggersMustNotWriteCache: &configuration.CacheWriteControlConfig{
+			ExemptWorkflows: []string{"triage.yml", "warm.yml"},
+			ExemptJobs:      []string{"ci/warm", "bot/*"},
+		},
+	}}}
+	s := AggregateGitHubStats(pipeline, pc)
+	want := []string{"ci/warm", "triage/label", "warm/warm"}
+	if strings.Join(s.CacheWriteExempted, ",") != strings.Join(want, ",") {
+		t.Errorf("CacheWriteExempted = %v, want %v", s.CacheWriteExempted, want)
+	}
+}
+
+// TestAggregate_DockerStepsCountAsImages pins the counters to the #571
+// split: a `uses: docker://` step runs an image, so it counts toward the
+// image counters (ISSUE-102/103) through StepImages and stays out of the
+// action-pinning ones (ISSUE-701 never judges it).
+func TestAggregate_DockerStepsCountAsImages(t *testing.T) {
+	digest := "sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+	pipeline := &ir.NormalizedPipeline{Jobs: []ir.Job{{
+		Name:  "ci/build",
+		Image: &ir.Image{Name: "alpine", Tag: "3.20"},
+		Uses: []ir.Action{
+			{Uses: "someowner/somerepo@v4"},
+			{Uses: "docker://alpine"},
+			{Uses: "docker://alpine:3.20@" + digest},
+		},
+		StepImages: []ir.Image{
+			{Name: "alpine", Tag: "latest"},
+			{Name: "alpine:3.20", Digest: digest},
+		},
+	}}}
+	pc := &configuration.PlumberConfig{GitHub: &configuration.ProviderConfig{}}
+	s := AggregateGitHubStats(pipeline, pc)
+
+	if s.ActionRefsTotal != 1 || s.ActionRefsUnpinned != 1 {
+		t.Errorf("ActionRefsTotal/Unpinned = %d/%d, want 1/1 (docker:// steps are images)", s.ActionRefsTotal, s.ActionRefsUnpinned)
+	}
+	if s.ImagesTotal != 3 {
+		t.Errorf("ImagesTotal = %d, want 3 (container + 2 docker:// steps)", s.ImagesTotal)
+	}
+	if s.ImagesPinnedByDigest != 1 {
+		t.Errorf("ImagesPinnedByDigest = %d, want 1", s.ImagesPinnedByDigest)
+	}
+	if s.ImagesUsingForbidden != 1 {
+		t.Errorf("ImagesUsingForbidden = %d, want 1 (the tagless step, on latest)", s.ImagesUsingForbidden)
 	}
 }

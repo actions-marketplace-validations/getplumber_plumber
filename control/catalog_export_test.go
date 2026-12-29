@@ -12,25 +12,29 @@ import (
 // the block its registered codes live in. Pinning the derivation keeps a
 // new control from landing in the wrong docs grouping silently (#440).
 func TestControlCategoriesFollowTheCodeBlocks(t *testing.T) {
-	blockCategory := map[byte]string{
-		'1': configuration.CategoryContainerImages,
-		'2': configuration.CategoryCICDVariables,
-		'3': configuration.CategoryCICDSecrets,
-		'4': configuration.CategoryPipelineComposition,
-		'5': configuration.CategoryAccessAndAuthorization,
-		'6': configuration.CategorySecuritySource,
-		'7': configuration.CategoryThirdPartyActions,
-		'8': configuration.CategoryWorkflowTriggersAndPermissions,
-		'9': configuration.CategoryRepositoryHygiene,
+	// Keyed by the hundreds block: "1" for 1xx ... "10" for 10xx. Every
+	// package manager owns its own block from 10xx on, all in one category.
+	blockCategory := map[string]string{
+		"1":  configuration.CategoryContainerImages,
+		"2":  configuration.CategoryCICDVariables,
+		"3":  configuration.CategoryCICDSecrets,
+		"4":  configuration.CategoryPipelineComposition,
+		"5":  configuration.CategoryAccessAndAuthorization,
+		"6":  configuration.CategorySecuritySource,
+		"7":  configuration.CategoryThirdPartyActions,
+		"8":  configuration.CategoryWorkflowTriggersAndPermissions,
+		"9":  configuration.CategoryRepositoryHygiene,
+		"10": configuration.CategoryPackageManagers,
 	}
 	for _, entry := range configuration.ControlsCatalog() {
 		codes := CodesForControl(entry.Name)
 		if len(codes) == 0 {
 			continue
 		}
-		blocks := map[byte]bool{}
+		blocks := map[string]bool{}
 		for _, c := range codes {
-			blocks[strings.TrimPrefix(string(c), "ISSUE-")[0]] = true
+			n := strings.TrimPrefix(string(c), "ISSUE-")
+			blocks[n[:len(n)-2]] = true
 		}
 		if len(blocks) != 1 {
 			t.Errorf("%s: codes span more than one block (%v); the category derivation assumes one", entry.Name, codes)
@@ -38,7 +42,7 @@ func TestControlCategoriesFollowTheCodeBlocks(t *testing.T) {
 		}
 		for b := range blocks {
 			if want := blockCategory[b]; entry.Category != want {
-				t.Errorf("%s: category %q, want %q (its codes live in the %cxx block)", entry.Name, entry.Category, want, b)
+				t.Errorf("%s: category %q, want %q (its codes live in the %sxx block)", entry.Name, entry.Category, want, b)
 			}
 		}
 	}
@@ -49,12 +53,16 @@ func TestControlCategoriesFollowTheCodeBlocks(t *testing.T) {
 // what the terminal prints, and the two describing one control differently
 // would be exactly the drift #440 exists to end.
 //
-// Two tolerated divergences, each deliberate: the forbidden-tags entry
-// computes its terminal name per run from the configured tags, and a
-// cross-provider control may word its terminal name per provider
-// ("Pipeline must not ..." on GitLab, "Workflows must not ..." on GitHub)
-// while the exported table carries ONE canonical name - which must then be
-// one of the observed wordings, never a third.
+// Two tolerated divergences, each deliberate: the forbidden-reference
+// entry computes its terminal name per run from the configured tags, and
+// a cross-provider control may word its terminal name in the provider's
+// own vocabulary ("Pipeline must not ..." on GitLab, "Workflows must not
+// ..." on GitHub) while the exported table carries ONE canonical name -
+// which must then be one of the observed wordings, never a third. Since
+// the 2026-09-22 issues-page review (spec section 5.2) the second
+// tolerance is a CLOSED list: TestControlDisplayNamesAgreeAcrossEveryCopy
+// names the two entries allowed to carry a flavoured wording and fails on
+// any other.
 func TestCatalogDisplayNamesMatchTheExportedTable(t *testing.T) {
 	pc := &configuration.PlumberConfig{}
 	glEntries := GitLabControls(pc)

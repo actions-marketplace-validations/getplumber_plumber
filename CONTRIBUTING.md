@@ -10,6 +10,7 @@ Thank you for your interest in contributing to Plumber! This guide will help you
 - [How to Contribute](#how-to-contribute)
   - [Reporting Issues](#reporting-issues)
   - [Submitting Pull Requests](#submitting-pull-requests)
+  - [Changing GitHub workflows](#changing-github-workflows)
 - [Development Setup](#development-setup)
   - [Prerequisites](#prerequisites)
   - [Building](#building)
@@ -98,11 +99,21 @@ Before opening an issue, please:
    - Screenshots/output examples if applicable
    - **"Allow edits from maintainers" enabled** (checked by default on GitHub). This lets maintainers push fixes or rebases directly to your branch, which speeds up the review process.
 
+### Changing GitHub workflows
+
+Every action our workflows use is locked in `.github/workflows/actions.lock`: its commit, its owner and repository ids, and the actions it calls in turn. The `Lockfile` check fails a PR whose workflows the lockfile doesn't fully cover.
+
+- After adding a workflow or changing any `uses:`, run `gh actions-lock` from the repository root (install it with `gh extension install github/gh-actions-lock`) and commit the updated lockfile with the workflow change.
+- Never edit `actions.lock` by hand.
+- Dependabot doesn't onboard a new workflow: that one needs `gh actions-lock` by hand. If a Dependabot bump PR fails the `Lockfile` check, run `gh actions-lock` on its branch.
+- Optional, before committing: `gh actions-lock --verify-local --no-fix` checks coverage offline. CI runs the full `gh actions-lock --verify`.
+- Review a lockfile change as a dependency change: a changed `commit` is new code that will run, and a changed `owner_id` or `repo_id` means the repository behind the name is not the one we locked.
+
 ## Development Setup
 
 ### Prerequisites
 
-- Go 1.25 or later (`go.mod` requests toolchain `go1.26.5`; run with `GOTOOLCHAIN=auto` so it is honoured)
+- Go 1.27 or later (`go.mod` requests toolchain `go1.27.5`; run with `GOTOOLCHAIN=auto` so it is honoured)
 - Make
 - Git
 - For testing against a real GitLab project: a GitLab token with `read_api` + `read_repository` scopes. Required even for a local checkout — GitLab "local mode" only resolves `include:local` from disk, and the config merge, per-include job harvest, variable scopes and branch protections all still go through the API.
@@ -157,11 +168,15 @@ export GITLAB_TOKEN=glpat-xxxx
 # Auto-detect from git remote
 ./plumber analyze
 
-# Specify project explicitly
-./plumber analyze --gitlab-url https://gitlab.com --project mygroup/myproject
+# Specify the project (a URL pasted from the browser works too)
+./plumber analyze gitlab.com/mygroup/myproject
 
 # With debug output
 ./plumber analyze --verbose
+
+# Markdown report of every GitHub request and the rate limit (plumber-debug.md,
+# or --debug=path.md)
+./plumber analyze --debug
 
 # Lower the score gate for testing (--threshold is deprecated and
 # cannot be combined with --min-points / --min-score)
@@ -180,7 +195,7 @@ gh auth login          # preferred; or export GH_TOKEN=ghp_xxxx
 ./plumber analyze
 
 # A repo you have not cloned (remote mode; a token is mandatory here)
-./plumber analyze --provider github --project owner/repo
+./plumber analyze github.com/owner/repo
 ```
 
 Remote mode does not read on-disk repo artefacts, so absence-based controls
@@ -446,6 +461,7 @@ Skip if your rule only reads fields the IR already exposes (jobs, scripts, trigg
   - `7xx` reserved for GitHub-specific supply-chain
   - `8xx` reserved for GitHub-specific triggers
   - `9xx` reserved for repo / dependabot artefacts
+  - `10xx` and up: package managers, one hundred-block per package manager (`10xx` is mise, under the `mise-en-place` control). Inside a block, codes take the next number in sequence whatever check raises them, and each one sets a `subject` (for mise: `lockfile`, `presence`, `versions`, `sources`, `tasks`) so the codes of one check can be filtered together. A new package manager takes the next free block, in the "Package Managers and Lockfiles" category. Its config is a top-level key of `.plumber.yaml` named after the package manager (`mise:`), not a block under `gitlab.controls` or `github.controls`: a package manager does not depend on the provider.
   Pick the next free number; existing assignments live in the constants block at the top of `codes.go`.
 - [ ] **Registry entry** — `errorCodeRegistry` map entry:
   ```go
@@ -459,7 +475,7 @@ Skip if your rule only reads fields the IR already exposes (jobs, scripts, trigg
       ControlName: "<controlName>", // MUST match .plumber.yaml key + registry.go entry
   },
   ```
-- [ ] **Identity declaration** — `finding/identity/declarations.go`. Add one entry mapping your ISSUE code to the ordered list of fields that identify a finding of that code across runs; its fingerprint is the hash of exactly these fields (recipe v4, see `docs/FINGERPRINT.md`). **The parity test (`finding/identity/parity_test.go`) fails the build if a registered code has no declaration**, so this is not optional, benched or not. Choose the fields by what the finding is *about* and what stays stable:
+- [ ] **Identity declaration** — `finding/identity/declarations.go`. Add one entry mapping your ISSUE code to the ordered list of fields that identify a finding of that code across runs; its fingerprint is the hash of exactly these fields (recipe v5, see `docs/FINGERPRINT.md`). **The parity test (`finding/identity/parity_test.go`) fails the build if a registered code has no declaration**, so this is not optional, benched or not. Choose the fields by what the finding is *about* and what stays stable:
   ```go
   var declarations = map[string][]string{
       // ...
@@ -688,6 +704,7 @@ The wizard is a **separate code path** from `.plumber.yaml`: it builds a curated
 
 - [ ] **`README.md`** — usually nothing to do. The README no longer carries a control count, per-control `<details>` blocks, or a "Valid control names" table; its `## Controls` section is a short prose summary that links to the website catalog. Touch it only if your control introduces a category that summary does not already cover.
 - [ ] **`docs/GITHUB_ISSUES.md`** (GitHub controls only) — add a TOC row under the right severity-category section (1xx/2xx/3xx/4xx/5xx/6xx), then a detailed `## ISSUE-XXX — <rule-name>` section with: severity + control name banner, threat model paragraph, bad/good YAML examples, FP guards if any, config snippet. Reference: the ISSUE-411 section we added during the Megalodon work.
+- [ ] **`docs/GITLAB_ISSUES.md`** (GitLab controls only) — same shape as the GitHub catalog above: a TOC row under the right severity-category section, then a detailed `## ISSUE-XXX — <rule-name>` section (severity + control name banner, threat model paragraph, bad/good YAML examples, config snippet). Reference: the ISSUE-414/ISSUE-415 sections added for the authorized-sources work.
 - [ ] **`docs/PBOM.md`** — only if you added PBOM enrichment (§11). Document both the JSON field and the CycloneDX property.
 - [ ] **`docs/scoring.md`** — only if your control's severity or contribution changes the score formula. Adding a new control at an existing severity does not require an update.
 - [ ] **Website — `getplumber.io/src/data/issues.ts`**. Each `ISSUE-XXX` entry has up to two sub-blocks keyed by provider:
@@ -827,6 +844,30 @@ When adding new fields to `.plumber.yaml`:
 3. Update `cmd/config.go` if the field needs special display handling in `config view`
 4. Update the README control documentation
 
+### Dated lists
+
+A few small tables are deliberately not computed from anywhere: they are a
+dated snapshot of an outside fact, checked by hand against the vendor's own
+docs, and never silently stale because each one carries the date it was last
+checked.
+
+- `internal/runners/retired.go`'s `retiredLabels`, dated by `RetiredAsOf`:
+  the GitHub-hosted runner labels GitHub stopped scheduling jobs on.
+- `internal/runners/preinstalled.go`'s `preinstalledTools`, dated by
+  `PreinstalledAsOf`: the command-line tools each hosted runner image ships
+  by default, per OS family.
+- `control/trust.go`'s `siblingOrganizations`: the tiny, documented list of
+  owner pairs treated as one organisation family for a redirected action's
+  sibling check. Keep this list short: only a documented, deliberate split
+  belongs here, never a guess.
+
+To update one: change the data, bump its `*AsOf` constant (the two runner
+tables) to today, run that package's tests (`go test ./internal/runners/...`
+or `go test ./control/...`), and re-run the corpus comparison (see
+[docs/scoring-v4-migration.md](docs/scoring-v4-migration.md)) so a shift in
+what a path's ceiling or state resolves to across real repositories is seen
+before it ships, not after.
+
 ## Commit Conventions
 
 We use [Conventional Commits](https://www.conventionalcommits.org/) with scopes. This enables automated releases via semantic-release.
@@ -897,14 +938,26 @@ Releases are automated by semantic-release. A handful of version / image-digest 
 
 ### Bumped automatically — do not hand-edit
 
-semantic-release runs two scripts in this repo:
+semantic-release runs these scripts in this repo:
 
-- `scripts/release-bump-version.sh` (in the tagged commit) — `action.yml`: the `version` input default and its "(e.g. vX)" hint.
-- `scripts/release-pin-refs.sh` (post-build, committed with `[skip ci]`) — the `templates/plumber.yml` component **image digest** line (`getplumber/plumber@sha256:… #vX`).
+- `scripts/release-plan.sh` (verify step, in both runs): exposes the next version to the workflow during the dry run, and refuses a real run that would cut another version than the one the image was built for.
+- `scripts/release-bump-version.sh` (in the tagged commit): in `action.yml`, the `version` input default and its "(e.g. vX)" hint; in `templates/plumber.yml`, the component **image digest** line (`getplumber/plumber@sha256:… #vX`).
 
-  > The same script also contains a `README.md` rewrite for the GitHub Action `uses: getplumber/plumber@<sha> # vX` pin. **It is currently dead.** Its sed requires a 40-hex SHA followed by a `# vX.Y.Z` comment, and the README now reads `uses: getplumber/plumber@<version>`, which can never match. The script still exits 0 and `pin-refs` still `git add README.md`, so the breakage is silent. Either restore a real SHA-pinned example in the README or drop the sed; do not assume the README pin is being maintained.
+The image is built and pushed by digest **before** the release commit (`release.yml`: `plan`, `docker`, `release`, `docker-tags`), so the commit a release tag points at pins the image of that same version. Up to v0.5.15 the digest was written after the tag, in a separate commit, and every tag of this repository pinned the previous version's image. The GitLab component tags were not affected: the component is published after the pin.
+
+What this order means when you operate a release:
+
+- The tag, the GitHub Release, the binaries and the Homebrew formula appear once the image is built, about ten minutes after the push.
+- To recover from a failed job, use **Re-run failed jobs**. "Re-run all jobs" plans no release once the tag exists, and skips every job after the plan.
+- If a commit lands on `main` between the plan and the release, the release job refuses (version mismatch, or branch behind). The next push to `main` releases both.
+- The version tags and `latest` are put on the image after the release. If `docker-tags` fails, the pinned digest still pulls; re-run the job.
+- `gh workflow run release.yml` never releases. On `main` it plans, builds and pushes an untagged image, then stops. On any other branch nothing runs: the workflow holds the release credentials and only ever executes reviewed code.
+
+The README carries no pinned version (`uses: getplumber/plumber@<version>`), so no script rewrites it.
 
 Also automated: the Homebrew formula (the `release.yml` Homebrew job) and `CHANGELOG.md` (semantic-release).
+
+Also checked: `.github/workflows/install-channels.yml` ("Install channels") runs on every published release, weekly, and on demand. It installs Plumber through each public channel (the Homebrew tap formula and `brew install`, `mise install github:getplumber/plumber@latest`, `go install github.com/getplumber/plumber@latest`) and fails when a channel serves anything other than the latest GitHub release. A red run means a channel is stale, not that the release is broken: re-run the Homebrew job of `release.yml` or wait for the Go module proxy, then re-run the check with `gh workflow run install-channels.yml`.
 
 ### Propagated automatically by marker — do not hand-edit
 

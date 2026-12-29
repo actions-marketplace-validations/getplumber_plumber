@@ -1,6 +1,8 @@
 package pbom
 
 import (
+	"slices"
+
 	"github.com/getplumber/plumber/control"
 	"github.com/getplumber/plumber/gitlab"
 	"github.com/getplumber/plumber/internal/ir"
@@ -46,6 +48,51 @@ func BuildImageComplianceData(result *control.AnalysisResult) *ImageComplianceDa
 		case control.CodeImageUnauthorizedSource:
 			data.UnauthorizedImages[link] = true
 		}
+	}
+	return data
+}
+
+// ImageComplianceFor returns the per-image compliance flags, or nil when this
+// run may not claim them. The flags are derived from findings, not from the
+// score, so an empty findings slice would otherwise mark every image
+// forbiddenTag:false / authorized:true and assert the very image checks
+// nobody ran, inside the document the flag exists to produce. With nil the
+// document records the inventory and claims nothing.
+//
+// Two runs may not claim them. noControls (--no-controls) evaluated nothing
+// at all. And a platform-mode run whose resolved policies do not enable an
+// image control evaluated it for no policy, which is the same absence of a
+// verdict; the findings it does have come from the policy runs' union, so the
+// flags it CAN claim are the policies' own.
+//
+// The answer is per control, not per pair: the forbidden-tag and the
+// authorized-source controls are independent, and a policy that pins tags
+// without restricting registries would otherwise publish "authorized" for
+// every image on the strength of the OTHER control having run. Dropping the
+// map of a control nobody enabled leaves that field out of every image (the
+// generator's existing tri-state), while the other one is still published.
+//
+// It lives here rather than beside one writer because both the PBOM
+// artifacts and the platform push's bill of materials are enriched from it,
+// and the two must never disagree about which verdict this run may claim.
+func ImageComplianceFor(result *control.AnalysisResult, noControls bool, platform *PlatformSummary) *ImageComplianceData {
+	if result == nil || noControls {
+		return nil
+	}
+	data := BuildImageComplianceData(result)
+	if platform == nil {
+		return data
+	}
+	if !platform.ForbiddenTagEvaluated {
+		data.ForbiddenTagImages = nil
+	}
+	if !platform.AuthorizedSourceEvaluated {
+		data.UnauthorizedImages = nil
+	}
+	if data.ForbiddenTagImages == nil && data.UnauthorizedImages == nil {
+		// No image control at all: nil, exactly as before, so the generator
+		// takes its no-compliance-data path rather than an empty one.
+		return nil
 	}
 	return data
 }
@@ -102,7 +149,24 @@ func BuildPlumberScoreSummary(score *control.PlumberScoreResult, scoreMode bool)
 			Medium:   score.Counts.Medium,
 			Low:      score.Counts.Low,
 		},
+		PathCounts: score.PathCounts,
 	}
+}
+
+// ApplyPlatformSummary stamps the platform-mode score block onto a document:
+// the per-policy verdicts and the platform's own global score. A no-op for a
+// standalone run (nil summary), which is what keeps those documents
+// byte-identical.
+//
+// It is the counterpart of BuildPlumberScoreSummary and deliberately does not
+// touch PlumberScore: in platform mode there is no run-level score to write
+// there, and the caller has already passed a nil one.
+func (p *PBOM) ApplyPlatformSummary(s *PlatformSummary) {
+	if p == nil || s == nil {
+		return
+	}
+	p.Policies = s.Policies
+	p.PlatformGlobalScore = s.GlobalScore
 }
 
 // normalizeIRImageRef builds the canonical image reference string from an
@@ -134,7 +198,7 @@ func collectGitHubPinnedImages(result *control.AnalysisResult, out *GitHubCompli
 		if j.Image != nil && j.Image.Digest != "" {
 			out.ImagesPinnedByDigest[normalizeIRImageRef(*j.Image)] = true
 		}
-		for _, s := range j.Services {
+		for _, s := range slices.Concat(j.StepImages, j.Services) {
 			if s.Digest != "" {
 				out.ImagesPinnedByDigest[normalizeIRImageRef(s)] = true
 			}

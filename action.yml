@@ -1,3 +1,11 @@
+# The calling workflow should grant these permissions on the token it
+# passes as github-token:
+#
+# permissions:
+#   contents: read
+#   actions: read # lets Plumber read workflow states and one run log to prove the token scope
+#   security-events: write # only if upload-sarif is true
+#   id-token: write # required by score-push
 name: "Plumber Score"
 description: "Plumber detects CI/CD security issues in your GitHub workflows and gives you a score."
 author: "Plumber (getplumber.io)"
@@ -8,16 +16,16 @@ branding:
 
 inputs:
   version:
-    description: "Plumber release tag to install (e.g. v0.4.51). Downloaded from GitHub Releases and verified against checksums.txt and SLSA attestation"
-    default: "v0.4.51"
+    description: "Plumber release tag to install (e.g. v0.7.40). Downloaded from GitHub Releases and verified against checksums.txt and SLSA attestation"
+    default: "v0.7.40"
   verify-attestation:
     description: "Verify the downloaded binary's build-provenance attestation (sigstore/SLSA) against the getplumber/plumber release workflow, using the gh CLI. This anchors the binary to a trusted build regardless of the mutable release tag. Disable for air-gapped or GHES setups without attestation access."
     default: "true"
   github-token:
-    description: "Token for the GitHub API (branch protection, advisory DB) and SARIF upload. Needs Administration:read for full branchMustBeProtected, and the job needs security-events:write to upload SARIF."
+    description: "Token for the GitHub API (branch protection, advisory DB, workflow states, runs, releases) and SARIF upload. Needs Administration:read for full branchMustBeProtected (tagMustBeProtected needs only Metadata:read, which every token has), actions:read to resolve a job's claims (whether it can run, and the repository default token's real write) from workflow states, the latest runs and one run's job log, and the job needs security-events:write to upload SARIF. Reading the repository's Actions policies, to tell whether pull_request_target is blocked, needs admin rights; without them the affected findings keep their severity, with a note on public github.com repositories. A refused read on any of these is never an error: the claim it would have settled stays unknown."
     default: ${{ github.token }}
   metadata-token:
-    description: "Optional token (public-repo read is enough) used only to resolve third-party action versions for the known-CVE check. Set it when an action is hosted in an org with an IP allow list that blocks the runner's GITHUB_TOKEN; it also raises the API rate limit. Default: none, Plumber falls back to an anonymous read and, if that fails too, skips the version check rather than guessing."
+    description: "Optional token (public-repo read is enough) used only to resolve third-party action versions for the known-CVE check. Set it when an action is hosted in an org with an IP allow list that blocks the runner's GITHUB_TOKEN; it also raises the API rate limit. Default: none, Plumber resolves versions with github-token and, if that is refused, skips the version check rather than guessing."
     default: ""
   project:
     description: "owner/repo to scan remotely (upstream-fetch, no checkout needed). Default: scan the checked-out repository."
@@ -55,6 +63,9 @@ inputs:
   platform:
     description: "Plumber platform base URL. Setting it pushes this run's full results there over CI OIDC, and takes precedence over score-push. The calling workflow MUST grant 'permissions: id-token: write'."
     default: ""
+  platform-allow-http:
+    description: "Allow platform to be plain http for a non-loopback host. Without it, http to anything but localhost/127.0.0.0/8/::1 is refused before any credential is sent; https and loopback http need no opt-in."
+    default: "false"
   fail-warnings:
     description: "Fail the run on warnings: unknown configuration keys (exit 2) and 'could not verify' checks such as a skipped known-CVE lookup when an action version cannot be resolved (exit 3). soft-fail does not mask exit 3."
     default: "false"
@@ -177,6 +188,7 @@ runs:
         IN_SCORE_PUSH: ${{ inputs.score-push }}
         IN_SCORE_ENDPOINT: ${{ inputs.score-endpoint }}
         IN_PLATFORM: ${{ inputs.platform }}
+        IN_PLATFORM_ALLOW_HTTP: ${{ inputs.platform-allow-http }}
         IN_FAIL_WARNINGS: ${{ inputs.fail-warnings }}
         IN_OUTPUT: ${{ inputs.output }}
         IN_PBOM: ${{ inputs.pbom }}
@@ -213,6 +225,7 @@ runs:
         [ "$IN_SCORE_PUSH" = "true" ] && args+=(--score-push)
         [ -n "$IN_SCORE_ENDPOINT" ] && args+=(--score-endpoint "$IN_SCORE_ENDPOINT")
         [ -n "$IN_PLATFORM" ] && args+=(--platform "$IN_PLATFORM")
+        [ "$IN_PLATFORM_ALLOW_HTTP" = "true" ] && args+=(--platform-allow-http)
         [ "$IN_FAIL_WARNINGS" = "true" ] && args+=(--fail-warnings)
         [ -n "$IN_OUTPUT" ]         && args+=(--output "$IN_OUTPUT")
         [ -n "$IN_PBOM" ]           && args+=(--pbom "$IN_PBOM")
@@ -278,13 +291,13 @@ runs:
 
     - name: Upload SARIF to Code Scanning
       if: ${{ always() && inputs.upload-sarif == 'true' && inputs.sarif != '' && hashFiles(inputs.sarif) != '' }}
-      uses: github/codeql-action/upload-sarif@f205ea1c3313d32999d8d6a48b4f6530d4437b38 # v4.37.4
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: ${{ inputs.sarif }}
 
     - name: Upload report artifacts
       if: ${{ always() && inputs.upload-artifacts == 'true' }}
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: ${{ inputs.artifact-name }}
         path: |

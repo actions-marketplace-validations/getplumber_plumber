@@ -6,10 +6,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/getplumber/plumber/internal/ir"
 )
 
-// CycloneDX spec version we're generating
+// CycloneDXSpecVersion is the CycloneDX specification version the PBOM is generated as.
 const CycloneDXSpecVersion = "1.5"
+
+// The CycloneDX export deliberately carries no per-job entry. PBOM.Jobs
+// (service images and runner tags) has no CycloneDX component type that fits:
+// a runner tag is not a component, and a service image is already published
+// as one through the pipeline's container images. Leaving it out keeps this
+// export's contract exactly as it was for every existing consumer.
 
 // CycloneDX represents a CycloneDX SBOM
 // Spec: https://cyclonedx.org/docs/1.5/json/
@@ -115,6 +123,8 @@ func (p *PBOM) ToCycloneDX(plumberVersion string) *CycloneDX {
 		}
 	}
 
+	cdx.Metadata.Properties = append(cdx.Metadata.Properties, platformScoreProperties(p)...)
+
 	// Add container images as components
 	for i, img := range p.ContainerImages {
 		component := CycloneDXComponent{
@@ -138,6 +148,14 @@ func (p *PBOM) ToCycloneDX(plumberVersion string) *CycloneDX {
 		if img.ForbiddenTag != nil {
 			component.Properties = append(component.Properties,
 				CycloneDXProperty{Name: "plumber:forbidden-tag", Value: fmt.Sprintf("%t", *img.ForbiddenTag)})
+		}
+		if img.Nested {
+			component.Properties = append(component.Properties,
+				CycloneDXProperty{Name: "plumber:nested", Value: "true"})
+		}
+		if len(img.Via) > 0 {
+			component.Properties = append(component.Properties,
+				CycloneDXProperty{Name: "plumber:via", Value: ir.ViaText(img.Via)})
 		}
 
 		cdx.Components = append(cdx.Components, component)
@@ -180,6 +198,10 @@ func (p *PBOM) ToCycloneDX(plumberVersion string) *CycloneDX {
 		if inc.Nested {
 			component.Properties = append(component.Properties,
 				CycloneDXProperty{Name: "plumber:nested", Value: "true"})
+		}
+		if len(inc.Via) > 0 {
+			component.Properties = append(component.Properties,
+				CycloneDXProperty{Name: "plumber:via", Value: ir.ViaText(inc.Via)})
 		}
 		if inc.Overridden {
 			component.Properties = append(component.Properties,
@@ -309,6 +331,37 @@ func mapIncludeTypeToCycloneDX(includeType string) string {
 	}
 }
 
+// platformScoreProperties renders the platform-mode score block as CycloneDX
+// metadata properties (spec s5): one triple per policy, then the platform's
+// own global score. Returns nothing for a standalone run, so no existing
+// document gains a property.
+//
+// The per-policy letter and points are omitted for a policy the CLI could not
+// evaluate: CycloneDX property values are strings, and an empty or zero one
+// would read as a verdict rather than as the absence of one. The policy is
+// still listed by its enforcement, so a reader sees that it exists and was
+// not scored.
+func platformScoreProperties(p *PBOM) []CycloneDXProperty {
+	props := []CycloneDXProperty{}
+	for _, pol := range p.Policies {
+		prefix := "plumber:policy:" + pol.Name + ":"
+		props = append(props, CycloneDXProperty{Name: prefix + "enforcement", Value: pol.Enforcement})
+		if pol.Score != "" {
+			props = append(props, CycloneDXProperty{Name: prefix + "score", Value: pol.Score})
+		}
+		if pol.FinalPoints != nil {
+			props = append(props, CycloneDXProperty{Name: prefix + "points-final", Value: fmt.Sprintf("%d", *pol.FinalPoints)})
+		}
+	}
+	if g := p.PlatformGlobalScore; g != nil {
+		if g.Letter != "" {
+			props = append(props, CycloneDXProperty{Name: "plumber:platform-global-score", Value: g.Letter})
+		}
+		props = append(props, CycloneDXProperty{Name: "plumber:platform-global-points", Value: fmt.Sprintf("%d", g.Points)})
+	}
+	return props
+}
+
 // projectComponentProperties builds the project-level CycloneDX
 // properties. On GitLab keep the historical "plumber:gitlab-url" key
 // so existing consumers (snapshots, dashboards) don't break; on
@@ -327,6 +380,13 @@ func projectComponentProperties(p ProjectInfo) []CycloneDXProperty {
 			CycloneDXProperty{Name: "plumber:gitlab-url", Value: p.GitLabURL},
 			CycloneDXProperty{Name: "plumber:project-id", Value: fmt.Sprintf("%d", p.ID)},
 		)
+	}
+	// The analyzed commit and ref (#443), emitted only when resolved.
+	if p.CommitSHA != "" {
+		props = append(props, CycloneDXProperty{Name: "plumber:git:commit", Value: p.CommitSHA})
+	}
+	if p.Ref != "" {
+		props = append(props, CycloneDXProperty{Name: "plumber:git:ref", Value: p.Ref})
 	}
 	return props
 }

@@ -53,7 +53,7 @@ func TestFetchContext_DecodesFullShape(t *testing.T) {
 	  "project": "e2e/rail-proj",
 	  "policies": [
 	    {"id":"33333333-3333-3333-3333-333333339501","name":"Baseline","enforcement":"report"},
-	    {"id":"44444444-4444-4444-4444-444444449501","name":"Blocking","enforcement":"block"}
+	    {"id":"44444444-4444-4444-4444-444444449501","name":"Blocking","enforcement":"block","min_points":80}
 	  ],
 	  "snapshot": {
 	    "collected_at": "2026-08-24T07:57:30.32668Z",
@@ -89,6 +89,12 @@ func TestFetchContext_DecodesFullShape(t *testing.T) {
 	}
 	if !ctx.Policies[1].Enforcement.Blocking() || ctx.Policies[0].Enforcement.Blocking() {
 		t.Fatalf("enforcement dials misread: %+v", ctx.Policies)
+	}
+	if ctx.Policies[0].MinPoints != nil {
+		t.Fatalf("policy without min_points must decode nil, got %d", *ctx.Policies[0].MinPoints)
+	}
+	if ctx.Policies[1].MinPoints == nil || *ctx.Policies[1].MinPoints != 80 {
+		t.Fatalf("policy min_points: want 80, got %v", ctx.Policies[1].MinPoints)
 	}
 	if ctx.Snapshot.CollectedAt == nil {
 		t.Fatal("collected_at must decode: it is what the run reports as the snapshot's age")
@@ -245,6 +251,149 @@ func TestResolveConfig_InvalidConfigIsA200(t *testing.T) {
 	if got.Valid || got.MergedYaml != "" {
 		t.Fatalf("decoded: %+v", got)
 	}
+}
+
+// TestResolveConfig_DecodesCiErrorsFromTheWire pins the decode of the
+// resolve response's ci_errors: GitLab's own sentences about an INVALID
+// merge, served by the platform since 2026-08-27 and dropped on the floor
+// by this client until 2026-11-05 (a customer saw only the generic "the git
+// host reported this CI configuration as invalid" with no reason).
+func TestResolveConfig_DecodesCiErrorsFromTheWire(t *testing.T) {
+	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"merged_yaml":"","resolved_sha":"cafe","valid":false,"source":"resolved","ci_errors":["Project `+"`"+`dep/library/ci`+"`"+` not found or access denied!","jobs config should contain at least one visible job"]}`)
+	})
+	got, err := c.ResolveConfig("a/b", "cafe", "", "")
+	if err != nil {
+		t.Fatalf("valid:false is a 200, not an error: %v", err)
+	}
+	if len(got.CiErrors) != 2 || got.CiErrors[0] != "Project `dep/library/ci` not found or access denied!" {
+		t.Fatalf("ci_errors not decoded: %+v", got.CiErrors)
+	}
+}
+
+// TestResolveConfig_DecodesIncludesFromTheWire pins the wire-level decode
+// of the resolve response's includes list, in the same per-entry shape as
+// snapshot.data.includes (location, raw, blob, contextProject, type,
+// extra, jobs, jobs_known). Absence of the key must decode to an empty
+// list, not a JSON error and not a defaulted non-nil slice.
+func TestResolveConfig_DecodesIncludesFromTheWire(t *testing.T) {
+	const body = `{
+	  "merged_yaml": "stages: [a]\n",
+	  "resolved_sha": "cafe",
+	  "valid": true,
+	  "source": "resolved",
+	  "includes": [
+	    {
+	      "location": "gitlab.com/c/anchor@1.0.0",
+	      "raw": "raw-anchor",
+	      "blob": "sha-anchor",
+	      "contextProject": "grp/anchor",
+	      "type": "component",
+	      "extra": {"project": "grp/anchor", "ref": "1.0.0"},
+	      "jobs": ["build"],
+	      "jobs_known": true
+	    },
+	    {
+	      "location": "gitlab.com/c/branch@2.0.0",
+	      "raw": "raw-branch",
+	      "blob": "sha-branch",
+	      "contextProject": "grp/branch",
+	      "type": "component",
+	      "extra": {"project": "grp/branch", "ref": "2.0.0"},
+	      "jobs": ["test"],
+	      "jobs_known": true
+	    }
+	  ]
+	}`
+	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, body)
+	})
+	got, err := c.ResolveConfig("a/b", "cafe", "", "")
+	if err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	if len(got.Includes) != 2 {
+		t.Fatalf("want 2 includes, got %d: %+v", len(got.Includes), got.Includes)
+	}
+	var first struct {
+		Location string `json:"location"`
+	}
+	if err := json.Unmarshal(got.Includes[0], &first); err != nil {
+		t.Fatalf("include[0] must round-trip as JSON: %v", err)
+	}
+	if first.Location != "gitlab.com/c/anchor@1.0.0" {
+		t.Fatalf("include[0].location = %q", first.Location)
+	}
+	if !bytesContain(got.Includes[1], "gitlab.com/c/branch@2.0.0") {
+		t.Fatalf("include[1] carried verbatim? got %s", got.Includes[1])
+	}
+
+	c2, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"merged_yaml":"x\n","resolved_sha":"cafe","valid":true,"source":"resolved"}`)
+	})
+	got2, err := c2.ResolveConfig("a/b", "cafe", "", "")
+	if err != nil {
+		t.Fatalf("ResolveConfig: %v", err)
+	}
+	if len(got2.Includes) != 0 {
+		t.Fatalf("a body without the includes key must decode empty, got %+v", got2.Includes)
+	}
+}
+
+// TestResolveConfig_IncludesPresenceSurvivesTheWire pins the decode this
+// fix depends on: ResolvedConfig.Includes must tell "the key was absent"
+// apart from "the key was served empty", because the platform is moving to
+// serve an explicit includes: [] for a configuration with zero includes,
+// and that is a complete, known answer rather than an unknown one.
+//
+// encoding/json already draws this line on a plain slice field (nil when
+// the key never appeared, a non-nil zero-length slice when it appeared as
+// []), so this test pins that wire-level behaviour rather than a type
+// change: present/empty/populated, by nil-ness and length together.
+func TestResolveConfig_IncludesPresenceSurvivesTheWire(t *testing.T) {
+	const merged = `"merged_yaml":"x\n","resolved_sha":"cafe","valid":true,"source":"resolved"`
+
+	t.Run("includes key absent decodes nil: unknown", func(t *testing.T) {
+		c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{`+merged+`}`)
+		})
+		got, err := c.ResolveConfig("a/b", "cafe", "", "")
+		if err != nil {
+			t.Fatalf("ResolveConfig: %v", err)
+		}
+		if got.Includes != nil {
+			t.Fatalf("want nil (absent), got %#v", got.Includes)
+		}
+	})
+
+	t.Run("includes key served empty decodes non-nil, zero-length: known empty", func(t *testing.T) {
+		c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{`+merged+`,"includes":[]}`)
+		})
+		got, err := c.ResolveConfig("a/b", "cafe", "", "")
+		if err != nil {
+			t.Fatalf("ResolveConfig: %v", err)
+		}
+		if got.Includes == nil {
+			t.Fatal("want a non-nil empty slice (known: zero includes), got nil (unknown)")
+		}
+		if len(got.Includes) != 0 {
+			t.Fatalf("want zero entries, got %d", len(got.Includes))
+		}
+	})
+
+	t.Run("includes key served populated decodes non-nil, non-empty", func(t *testing.T) {
+		c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{`+merged+`,"includes":[{"location":"gitlab.com/c/x@1.0.0","type":"component"}]}`)
+		})
+		got, err := c.ResolveConfig("a/b", "cafe", "", "")
+		if err != nil {
+			t.Fatalf("ResolveConfig: %v", err)
+		}
+		if len(got.Includes) != 1 {
+			t.Fatalf("want 1 entry, got %d", len(got.Includes))
+		}
+	})
 }
 
 func TestResolveConfig_503IsTypedAndNeverFatal(t *testing.T) {

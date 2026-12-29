@@ -1,6 +1,9 @@
 package identity
 
-import "sort"
+import (
+	"slices"
+	"sort"
+)
 
 // declarations maps every registered ISSUE code to the ordered field names
 // that identify one finding instance of that code across runs. This table IS
@@ -136,14 +139,24 @@ var declarations = map[string][]string{
 	"ISSUE-403": {"file", "job", "includePath"},
 	// Forbidden include version: keyed on the include path.
 	"ISSUE-404": {"file", "job", "includePath"},
-	// Missing required template: keyed on the template path.
-	"ISSUE-405": {"file", "job", "templatePath"},
-	// Forbidden override of a required template: keyed on the template path.
-	"ISSUE-406": {"file", "job", "templatePath"},
-	// Missing required component: keyed on the component path.
-	"ISSUE-408": {"file", "job", "componentPath"},
-	// Forbidden override of a required component: keyed on the component path.
-	"ISSUE-409": {"file", "job", "componentPath"},
+	// Missing required template: ONE finding per rule evaluation (row 107), the code alone is the
+	// identity; the missing entries travel as data (missingGroups, one list per alternative) and
+	// never re-key the issue, so a dismissal survives changes to the missing set.
+	"ISSUE-405": {},
+	// Forbidden override of a required template: keyed on the template path and
+	// on the override fingerprint (row 85), the digest of the override content.
+	// The path alone made every override of one template the same issue forever,
+	// so a decision taken on one override silently carried over to whatever the
+	// override became next. With the fingerprint in the key, the identity moves
+	// exactly when the overriding content moves, and only then.
+	"ISSUE-406": {"file", "job", "templatePath", "overrideFingerprint"},
+	// Missing required component: ONE finding per rule evaluation (row 107), the code alone is the
+	// identity; the missing entries travel as data (missingGroups, one list per alternative) and
+	// never re-key the issue, so a dismissal survives changes to the missing set.
+	"ISSUE-408": {},
+	// Forbidden override of a required component: keyed on the component path and
+	// on the override fingerprint (row 85), for the reason given on ISSUE-406.
+	"ISSUE-409": {"file", "job", "componentPath", "overrideFingerprint"},
 	// Security job weakened: keyed on the weakening token (detail = allow_failure / when_manual / rules_override), a stable token, NOT the prose reason.
 	"ISSUE-410": {"file", "job", "detail"},
 	// Unverified script execution: keyed on the script line.
@@ -152,8 +165,14 @@ var declarations = map[string][]string{
 	"ISSUE-412": {"file", "job", "serviceImage"},
 	// Docker-in-Docker with an insecure daemon: one finding per job, keyed on the job (detail was prose; the finding is one-per-job so it needs no discriminator).
 	"ISSUE-413": {"file", "job"},
-	// Required action/workflow missing: keyed on the required action.
-	"ISSUE-417": {"file", "job", "requiredAction"},
+	// Untrusted CI/CD component source: keyed on the component path, like ISSUE-408/409; an include is not a job, so job stays a deterministic empty pair (assertNoJob pins that).
+	"ISSUE-414": {"file", "job", "componentPath"},
+	// Untrusted `run:` step function source: keyed on the function ref (link); step discriminates two steps in one job referencing the same function.
+	"ISSUE-415": {"file", "job", "link", "step"},
+	// Required action/workflow missing: ONE finding per rule evaluation (row 107), the code alone is
+	// the identity; the missing entries travel as data (missingGroups, one list per alternative) and
+	// never re-key the issue, so a dismissal survives changes to the missing set.
+	"ISSUE-417": {},
 	// Workflow has no `concurrency:` block: one finding per workflow file, keyed on the file (benched, not yet live: declaration provisional, revisit on unbench).
 	"ISSUE-418": {"file"},
 	// Known misfeature pattern (checkout dir uploaded as artefact): one per job, keyed on the job (benched, not yet live: declaration provisional, revisit on unbench).
@@ -174,20 +193,32 @@ var declarations = map[string][]string{
 	"ISSUE-505": {"file", "job", "branchName"},
 	// MR settings not compliant: singleton finding (one per project); the platform IdOnly was empty, so the identity is the code alone. Deliberate consequence: changing WHICH settings deviate does not re-key the finding.
 	"ISSUE-506": {},
+	// Tag pattern not protected: one finding per configured tag pattern, keyed on the pattern; with no pattern configured, one finding keyed on the provider's all-tags target (`~ALL` on GitHub, `*` on GitLab). Which protections are missing is data only, so tightening one of them does not re-key the finding.
+	"ISSUE-510": {"tagPattern"},
+	// Project member quota: one finding per role outside its bounds, keyed on the role name (owner, maintainer, developer, total). The counts and bounds are data: a change in how far outside the quota a role sits does not re-key the finding. Same identity as the v1 platform's role-quota issue.
+	"ISSUE-507": {"role"},
+	// Job runs on a runner that is not authorized: one finding per job and runner it asks for (one per matrix combination asking for a different runner), keyed on the runner (its labels, then its group, as written). Why the runner is refused is data only.
+	"ISSUE-511": {"file", "job", "runner"},
+	// Job's runner cannot be known before it runs: keyed like ISSUE-511, on the job and the runner as written.
+	"ISSUE-512": {"file", "job", "runner"},
 	// Security policy project not linked: singleton finding (one per project); the platform IdOnly was empty, so the identity is the code alone.
 	"ISSUE-601": {},
 	// Workflow has no explicit name: one finding per workflow file, keyed on the file (benched, not yet live: declaration provisional, revisit on unbench). Renumbered from 601 when the security-policy control took 601 (#417).
 	"ISSUE-422": {"file"},
+	// Workflow file could not be parsed as a workflow: one finding per workflow file, keyed on the file (#517).
+	"ISSUE-423": {"file"},
 	// Action not pinned by commit SHA: keyed on the action ref (uses); step separates a reused action.
 	"ISSUE-701": {"file", "job", "uses", "step"},
+	// Reference missing from the workflow's lockfile entry: keyed like ISSUE-701 (#707).
+	"ISSUE-718": {"file", "job", "uses", "step"},
 	// Action in an archived repo: keyed on the action ref (uses); step separates a reused action.
 	"ISSUE-702": {"file", "job", "uses", "step"},
 	// Action version has a published advisory: keyed on the action ref (uses); step separates a reused action.
 	"ISSUE-703": {"file", "job", "uses", "step"},
 	// Container registry password hard-coded: one container per job, keyed on the job (benched, not yet live: declaration provisional, revisit on unbench).
 	"ISSUE-704": {"file", "job"},
-	// Publish workflow may consume a poisoned cache: keyed on the action ref (uses); step separates a reused action.
-	"ISSUE-705": {"file", "job", "uses", "step"},
+	// Job granted cache write on an untrusted trigger: one cache-mode in effect per job, keyed on the job.
+	"ISSUE-705": {"file", "job"},
 	// Dockerfile FROM not pinned by digest: keyed on the base image (benched, not yet live: declaration provisional, revisit on unbench).
 	"ISSUE-706": {"file", "job", "image"},
 	// Pinned SHA not in the action's repo: keyed on the action ref (uses); step separates a reused action.
@@ -226,6 +257,53 @@ var declarations = map[string][]string{
 	"ISSUE-904": {},
 	// Repository has no SECURITY.md: one finding per repository, keyed on the code alone (singleton) (benched, not yet live: declaration provisional, revisit on unbench).
 	"ISSUE-905": {},
+	// mise (10xx). file is the mise config, or the lockfile for findings on
+	// a lock entry; package is the tool key and platform the os-arch key.
+	// No version: a bump must not re-key an unchanged finding.
+	// mise config without its lockfile: one per config file.
+	"ISSUE-1001": {"file"},
+	// mise lockfiles turned off: one per config file.
+	"ISSUE-1002": {"file"},
+	// Tool request with no lock entry: keyed on the tool.
+	"ISSUE-1003": {"file", "package"},
+	// Locked download without checksum: keyed on the tool and platform.
+	"ISSUE-1004": {"file", "package", "platform"},
+	// Locked download with an untrusted provenance: keyed on the tool,
+	// platform and provenance kind.
+	"ISSUE-1005": {"file", "package", "platform", "provenance"},
+	// Locked download without provenance: keyed on the tool and platform.
+	"ISSUE-1006": {"file", "package", "platform"},
+	// Required platform not locked: keyed on the tool and platform.
+	"ISSUE-1007": {"file", "package", "platform"},
+	// Lockfile format too old: one per lockfile.
+	"ISSUE-1008": {"file"},
+	// Tool only in .tool-versions: keyed on the tool.
+	"ISSUE-1009": {"file", "package"},
+	// No mise config while mise is required: one per repository.
+	"ISSUE-1010": {},
+	// Forbidden version request: keyed on the tool and the request, the
+	// defect itself (a tool can list several versions).
+	"ISSUE-1011": {"file", "package", "request"},
+	// Version not readable statically: keyed on the tool and the request.
+	"ISSUE-1012": {"file", "package", "request"},
+	// Untrusted tool: keyed on the tool. No source: a shorthand whose lock
+	// entry changes backend is the same finding.
+	"ISSUE-1013": {"file", "package"},
+	// Untrusted locked URL: keyed on the lockfile, the tool, the platform
+	// and the URL.
+	"ISSUE-1014": {"file", "package", "platform", "value"},
+	// Untrusted URL replacement: keyed on the setting and its target.
+	"ISSUE-1015": {"file", "setting", "value"},
+	// Untrusted option: keyed on the tool, the option and its URL (two
+	// requests of one tool can set the same option to different URLs).
+	"ISSUE-1016": {"file", "package", "option", "value"},
+	// Locked without download data: keyed on the tool, and the platform
+	// when the entry has platform tables.
+	"ISSUE-1018": {"file", "package", "platform"},
+	// Committed local config: one per file.
+	"ISSUE-1019": {"file"},
+	// Required tasks missing: one finding per project, keyed on its config.
+	"ISSUE-1017": {"file"},
 }
 
 // Declared returns the identity field names declared for code, and whether
@@ -249,4 +327,37 @@ func DeclaredCodes() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// optionalDeclarations (recipe 8) names, per code, the keys appended to the
+// identity after the declared ones, only when the finding carries a non-empty
+// value: a finding without them hashes as under recipe 7. via is the chain a
+// nested uses entry was reached through (monorepo spec 2026-10-16 section 6),
+// rendered outermost first, " > " separated. Only the uses-keyed GitHub codes
+// whose rule can run on a nested entry carry it, including ISSUE-306 (App
+// token issued without revocation: a nested wrapper that mints the token is
+// a distinct finding from a direct one). ISSUE-302 stays out: its rule is
+// job-level on a reusable call, and the caller-prefixed job name already
+// separates one call path from another, so no chain is needed to tell two
+// paths apart. ISSUE-419 also stays out by ruling, not oversight: it is
+// keyed on the job alone, and a direct and a nested occurrence in one job
+// are meant to stay one finding, the same semantic as two direct ones. The
+// job-keyed codes otherwise keep their recipe 7 identity whatever the
+// payload holds.
+var optionalDeclarations = map[string][]string{
+	"ISSUE-307": {"via"}, "ISSUE-310": {"via"}, "ISSUE-402": {"via"}, "ISSUE-421": {"via"},
+	"ISSUE-701": {"via"}, "ISSUE-702": {"via"}, "ISSUE-703": {"via"}, "ISSUE-707": {"via"},
+	"ISSUE-708": {"via"}, "ISSUE-709": {"via"}, "ISSUE-711": {"via"}, "ISSUE-713": {"via"},
+	"ISSUE-714": {"via"}, "ISSUE-715": {"via"}, "ISSUE-716": {"via"}, "ISSUE-718": {"via"}, "ISSUE-804": {"via"},
+	"ISSUE-306": {"via"},
+}
+
+// OptionalDeclared returns the optional identity keys of code (recipe 8), as
+// a copy, and whether it has any.
+func OptionalDeclared(code string) ([]string, bool) {
+	d, ok := optionalDeclarations[code]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(d), true
 }

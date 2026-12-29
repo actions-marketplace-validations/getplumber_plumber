@@ -97,7 +97,7 @@ func TestSecurityPolicyConfigContract(t *testing.T) {
 	}
 	fires := func(linkedID int, cfg map[string]any) bool {
 		p := &ir.NormalizedPipeline{Provider: ir.ProviderGitLab, SecurityPolicyProject: &ir.SecurityPolicyProjectState{Known: true, LinkedProjectID: linkedID}}
-		findings, err := engine.Evaluate(context.Background(), p, cfg)
+		findings, err := evaluateStrict(engine, context.Background(), p, cfg)
 		if err != nil {
 			t.Fatalf("evaluate: %v", err)
 		}
@@ -112,9 +112,9 @@ func TestSecurityPolicyConfigContract(t *testing.T) {
 	// expectedProjectId set via the REAL projection: a mismatch fires, a match does not.
 	cfgExpect := buildEngineConfig(&configuration.ControlsConfig{
 		ProjectMustHaveSecurityPolicySource: &configuration.SecurityPolicyControlConfig{
-			Enabled: spBoolPtr(true), ExpectedProjectId: spIntPtr(9),
+			Enabled: spBoolPtr(true), ExpectedProjectID: spIntPtr(9),
 		},
-	})
+	}, "")
 	if _, ok := cfgExpect["projectMustHaveSecurityPolicySource"]; !ok {
 		t.Fatal("buildEngineConfig did not project a projectMustHaveSecurityPolicySource block")
 	}
@@ -128,7 +128,7 @@ func TestSecurityPolicyConfigContract(t *testing.T) {
 	// expectedProjectId unset -> require any linkage: nothing linked fires, a linked project passes.
 	cfgAny := buildEngineConfig(&configuration.ControlsConfig{
 		ProjectMustHaveSecurityPolicySource: &configuration.SecurityPolicyControlConfig{Enabled: spBoolPtr(true)},
-	})
+	}, "")
 	if !fires(0, cfgAny) {
 		t.Fatal("require-any, nothing linked: expected ISSUE-601 to fire")
 	}
@@ -139,7 +139,7 @@ func TestSecurityPolicyConfigContract(t *testing.T) {
 	// expectedProjectPath via the REAL projection: case-insensitive path match.
 	firesPath := func(linkedPath string, cfg map[string]any) bool {
 		p := &ir.NormalizedPipeline{Provider: ir.ProviderGitLab, SecurityPolicyProject: &ir.SecurityPolicyProjectState{Known: true, LinkedProjectID: 5, LinkedProjectPath: linkedPath}}
-		findings, err := engine.Evaluate(context.Background(), p, cfg)
+		findings, err := evaluateStrict(engine, context.Background(), p, cfg)
 		if err != nil {
 			t.Fatalf("evaluate: %v", err)
 		}
@@ -154,7 +154,7 @@ func TestSecurityPolicyConfigContract(t *testing.T) {
 		ProjectMustHaveSecurityPolicySource: &configuration.SecurityPolicyControlConfig{
 			Enabled: spBoolPtr(true), ExpectedProjectPath: spStrPtr("Grp/Policies"),
 		},
-	})
+	}, "")
 	if firesPath("grp/policies", cfgPath) {
 		t.Fatal("path match (case-insensitive): expected no ISSUE-601")
 	}

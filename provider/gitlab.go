@@ -8,6 +8,7 @@ import (
 	"github.com/getplumber/plumber/configuration"
 	"github.com/getplumber/plumber/control"
 	glabCI "github.com/getplumber/plumber/gitlab"
+	"github.com/getplumber/plumber/internal/ir"
 	"github.com/getplumber/plumber/pbom"
 	"github.com/spf13/cobra"
 )
@@ -22,7 +23,7 @@ type GitLabProvider struct{}
 func (p *GitLabProvider) Name() string { return "gitlab" }
 
 func (p *GitLabProvider) Controls(pc *configuration.PlumberConfig) []control.ControlEntry {
-	return control.GitLabControls(pc)
+	return control.RunControls(pc, configuration.ProviderGitLab)
 }
 
 func (p *GitLabProvider) ComputeCompliance(result *control.AnalysisResult, conf *configuration.Configuration) (float64, int) {
@@ -43,7 +44,7 @@ func (p *GitLabProvider) ComputeCompliance(result *control.AnalysisResult, conf 
 	}
 	passed := 0
 	controlCount := 0
-	entries := control.GitLabControls(conf.PlumberConfig)
+	entries := control.RunControls(conf.PlumberConfig, configuration.ProviderGitLab)
 	control.MarkSkippedByFilter(entries, conf.ControlsFilter, conf.SkipControlsFilter)
 	for _, e := range entries {
 		if e.Skipped {
@@ -86,32 +87,39 @@ func (p *GitLabProvider) RunRemote(_ *configuration.Configuration) (*control.Ana
 	return nil, ErrNoRemote
 }
 
-// noControlsAwareImageCompliance returns the per-image compliance flags, or
-// nil when the run evaluated nothing. The flags are derived from findings,
-// not from the score, so an empty findings slice would otherwise mark every
-// image forbiddenTag:false / authorized:true and assert the very image
-// checks --no-controls skipped, inside the artifact the flag exists to
-// produce. With nil the PBOM records the inventory and claims nothing.
-// conf is required, as everywhere else on this path (the writers read
+// imageComplianceFor is pbom.ImageComplianceFor with this path's conf read
+// for it. conf is required, as everywhere else on this path (the writers read
 // conf.GitlabURL unconditionally).
-func noControlsAwareImageCompliance(result *control.AnalysisResult, conf *configuration.Configuration) *pbom.ImageComplianceData {
-	if conf.NoControls {
-		return nil
-	}
-	return pbom.BuildImageComplianceData(result)
+func imageComplianceFor(result *control.AnalysisResult, conf *configuration.Configuration, platform *pbom.PlatformSummary) *pbom.ImageComplianceData {
+	return pbom.ImageComplianceFor(result, conf.NoControls, platform)
 }
 
-func (p *GitLabProvider) WritePBOM(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool) error {
-	complianceData := noControlsAwareImageCompliance(result, conf)
+// pipelineJobsOf returns the analyzed pipeline's jobs, which the PBOM reads
+// for each job's service images and runner tags. Nil when the run produced no
+// normalized pipeline (a missing or invalid CI configuration), so the
+// document leaves the jobs key out rather than claiming an empty pipeline.
+func pipelineJobsOf(result *control.AnalysisResult) []ir.Job {
+	if result == nil || result.Pipeline == nil {
+		return nil
+	}
+	return result.Pipeline.Jobs
+}
+
+func (p *GitLabProvider) WritePBOM(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool, platform *pbom.PlatformSummary) error {
+	complianceData := imageComplianceFor(result, conf, platform)
 	overrideData := pbom.BuildIncludeOverrideData(result)
 	gen := pbom.NewGenerator(result.ProjectPath, result.ProjectID, conf.GitlabURL, conf.Branch).
 		WithComplianceData(complianceData).
-		WithIncludeOverrideData(overrideData)
+		WithIncludeOverrideData(overrideData).
+		WithJobResources(pipelineJobsOf(result)).
+		WithCapabilities(CapabilitiesOf(result, conf)).
+		WithCommit(result.ArtifactCommitSHA, result.ArtifactRef)
 	if conf.NoControls {
 		gen = gen.WithoutComplianceVerdicts()
 	}
 	bom := gen.Generate(result.PipelineImageData, result.PipelineOriginData)
 	bom.PlumberScore = pbom.BuildPlumberScoreSummary(score, scoreMode)
+	bom.ApplyPlatformSummary(platform)
 
 	f, err := os.Create(filePath)
 	if err != nil {
@@ -123,17 +131,20 @@ func (p *GitLabProvider) WritePBOM(result *control.AnalysisResult, conf *configu
 	return enc.Encode(bom)
 }
 
-func (p *GitLabProvider) WritePBOMCycloneDX(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool) error {
-	complianceData := noControlsAwareImageCompliance(result, conf)
+func (p *GitLabProvider) WritePBOMCycloneDX(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool, platform *pbom.PlatformSummary) error {
+	complianceData := imageComplianceFor(result, conf, platform)
 	overrideData := pbom.BuildIncludeOverrideData(result)
 	gen := pbom.NewGenerator(result.ProjectPath, result.ProjectID, conf.GitlabURL, conf.Branch).
 		WithComplianceData(complianceData).
-		WithIncludeOverrideData(overrideData)
+		WithIncludeOverrideData(overrideData).
+		WithJobResources(pipelineJobsOf(result)).
+		WithCommit(result.ArtifactCommitSHA, result.ArtifactRef)
 	if conf.NoControls {
 		gen = gen.WithoutComplianceVerdicts()
 	}
 	bom := gen.Generate(result.PipelineImageData, result.PipelineOriginData)
 	bom.PlumberScore = pbom.BuildPlumberScoreSummary(score, scoreMode)
+	bom.ApplyPlatformSummary(platform)
 	cdx := bom.ToCycloneDX("")
 
 	f, err := os.Create(filePath)
@@ -155,7 +166,7 @@ func (p *GitLabProvider) PostAnalysisActions(cmd *cobra.Command, result *control
 			fmt.Fprintf(os.Stderr, "Skipping merge request comment: data collection was incomplete; not overwriting with a partial result.\n")
 		} else if mrIID := glabCI.DetectMergeRequestIID(); mrIID != 0 {
 			fmt.Fprintf(os.Stderr, "Merge request pipeline detected (MR !%d), posting Plumber comment...\n", mrIID)
-			if err := control.ManageMergeRequestComment(result.ProjectID, mrIID, result, conf.PlumberConfig, s.Passed, s.GateLine, conf, s.Score, s.ScoreMode, s.ScorePoint); err != nil {
+			if err := control.ManageMergeRequestComment(result.ProjectID, mrIID, result, conf.PlumberConfig, s.Passed, s.GateLine, conf, s.Score, s.ScoreMode, s.ScorePoint, s.Platform); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to post merge request comment: %v\n", err)
 			} else {
 				fmt.Fprintf(os.Stderr, "Merge request comment posted successfully\n")
@@ -168,7 +179,14 @@ func (p *GitLabProvider) PostAnalysisActions(cmd *cobra.Command, result *control
 			fmt.Fprintf(os.Stderr, "Skipping badge update (%s)\n", skipReason)
 		} else {
 			fmt.Fprintf(os.Stderr, "Updating project badge...\n")
-			if err := control.ManageProjectBadge(result.ProjectID, conf, s.Score); err != nil {
+			// In platform mode the letter is the platform's global one, and
+			// there is no local score to fall back on when it is missing:
+			// the badge is then left on its last good value (spec s5).
+			update := func() error { return control.ManageProjectBadge(result.ProjectID, conf, s.Score) }
+			if s.Platform != nil {
+				update = func() error { return control.ManageProjectBadgePlatform(result.ProjectID, conf, s.Platform) }
+			}
+			if err := update(); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to update project badge: %v\n", err)
 			} else {
 				fmt.Fprintf(os.Stderr, "Project badge updated successfully\n")
@@ -185,6 +203,13 @@ func (p *GitLabProvider) CIEnvVars() CIEnvMapping {
 		ServerURL: "CI_SERVER_URL",
 		RepoPath:  "CI_PROJECT_PATH",
 		CommitSHA: "CI_COMMIT_SHA",
+		RefName:   "CI_COMMIT_REF_NAME",
+		// Set by GitLab only on merged results pipelines and merge trains,
+		// where CI_COMMIT_SHA is the ephemeral merge commit.
+		MergeRequestSourceSHA: "CI_MERGE_REQUEST_SOURCE_BRANCH_SHA",
+		// Set on every merge request pipeline; differs from CI_PROJECT_PATH
+		// when the merge request comes from a fork.
+		MergeRequestSourceProjectPath: "CI_MERGE_REQUEST_SOURCE_PROJECT_PATH",
 	}
 }
 

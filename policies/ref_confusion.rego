@@ -15,6 +15,7 @@
 package ref_confusion
 
 import rego.v1
+import data.lib.provenance
 
 # GitHub: a `uses:` action ref that resolves as both a tag and a branch.
 deny contains finding if {
@@ -22,14 +23,28 @@ deny contains finding if {
 	job := input.pipeline.jobs[i]
 	action := job.uses[j]
 	action.metadata.refIsAmbiguous == true
-	finding := {
+	base := {
 		"code":     "ISSUE-402",
 		"severity": "medium",
-		"message":  sprintf("job %q references %q — the ref name resolves as both a tag AND a branch upstream, which revision runs is ambiguous", [job.name, action.uses]),
+		"message":  provenance.message(sprintf("Job `%s` references `%s`, whose ref resolves as both a tag and a branch upstream.", [job.name, action.uses]), action),
 		"job":      job.name,
 		"uses":     action.uses,
 		"line":     object.get(action, "line", 0),
 	}
+	finding := object.union(object.union(base, _locked_fields(job, action)), provenance.fields(action))
+}
+
+# _locked_fields: the runner refuses a step's own locked entry whose tag
+# and branch name different commits, and the job does not start (#700).
+default _locked_fields(_, _) := {}
+
+_locked_fields(job, action) := {
+	"occurrenceSeverity": "low",
+	"message":            provenance.message(sprintf("Job `%s` references `%s`, whose ref resolves as both a tag and a branch upstream: the runner refuses its entry in the workflow lockfile, so the job does not start. Keep the workflow out of the lockfile and pin the commit SHA, which gh actions-lock rewrites back to the tag.", [job.name, action.uses]), action),
+} if {
+	action.lockedByLockfile
+	count(object.get(action, "via", [])) == 0
+	action.metadata.refBranchDiffers
 }
 
 # GitLab: an `include:` (project ref: or component @version) whose ref
@@ -41,13 +56,14 @@ deny contains finding if {
 	finding := {
 		"code":                  "ISSUE-402",
 		"severity":              "medium",
-		"message":               sprintf("%s pins ref '%s' — it resolves as both a tag AND a branch in the source project, so which revision runs is ambiguous; pin to a commit SHA to disambiguate", [inc.source, inc.ref]),
+		"message":               sprintf("The include `%s` pins the ref `%s`, which resolves as both a tag and a branch in the source project.", [inc.source, inc.ref]),
 		# No "job": an include is not a job. includePath names what this finding
 		# is about (finding/identity). componentName stays as payload.
 		"includePath":           inc.source,
 		"file":                  object.get(inc, "originFile", ""),
 		"line":                  object.get(inc, "originLine", 0),
 		"version":               inc.ref,
+		"subject":               _include_subject(inc),
 		"gitlabIncludeLocation": inc.source,
 		"gitlabIncludeType":     inc.kind,
 		"nested":                object.get(inc, "nested", false),
@@ -55,3 +71,9 @@ deny contains finding if {
 		"originHash":            object.get(inc, "originHash", 0),
 	}
 }
+
+# _include_subject: the include at its ref, the entry an attack path
+# starts from; the bare source when the include names no ref.
+_include_subject(inc) := sprintf("%s@%s", [inc.source, inc.ref]) if {
+	object.get(inc, "ref", "") != ""
+} else := inc.source

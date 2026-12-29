@@ -224,6 +224,10 @@ func buildLegacyResult(e control.ControlEntry, result *control.AnalysisResult, p
 		return "imageForbiddenTagsResult", buildImageForbiddenTagsBlock(common, result, pc, findings)
 	case "containerImageMustComeFromAuthorizedSources":
 		return "imageAuthorizedSourcesResult", buildImageAuthorizedSourcesBlock(common, result, findings)
+	case "componentMustComeFromAuthorizedSources":
+		return "componentAuthorizedSourcesResult", buildComponentAuthorizedSourcesBlock(common, result, findings)
+	case "functionMustComeFromAuthorizedSources":
+		return "functionAuthorizedSourcesResult", buildFunctionAuthorizedSourcesBlock(common, result, findings)
 	case "branchMustBeProtected":
 		return "branchProtectionResult", buildBranchProtectionBlock(common, result, pc, findings)
 	case "projectMustHaveSecurityPolicySource":
@@ -239,9 +243,17 @@ func buildLegacyResult(e control.ControlEntry, result *control.AnalysisResult, p
 	case "includesMustNotUseForbiddenVersions":
 		return "forbiddenVersionsIncludesResult", buildForbiddenVersionsBlock(common, result, findings)
 	case "pipelineMustIncludeComponent":
-		return "requiredComponentsResult", buildRequirementGroupsBlock(common, pc.ControlsFor("gitlab").PipelineMustIncludeComponent, result, findings)
+		var groups [][]string
+		if cfg := pc.ControlsFor("gitlab").PipelineMustIncludeComponent; cfg != nil {
+			groups = cfg.RequiredGroups
+		}
+		return "requiredComponentsResult", buildRequirementGroupsBlock(common, groups, result, findings)
 	case "pipelineMustIncludeTemplate":
-		return "requiredTemplatesResult", buildRequirementGroupsTemplateBlock(common, pc.ControlsFor("gitlab").PipelineMustIncludeTemplate, result, findings)
+		var groups [][]string
+		if cfg := pc.ControlsFor("gitlab").PipelineMustIncludeTemplate; cfg != nil {
+			groups = cfg.RequiredGroups
+		}
+		return "requiredTemplatesResult", buildRequirementGroupsBlock(common, groups, result, findings)
 	case "pipelineMustNotEnableDebugTrace":
 		return "debugTraceResult", buildDebugTraceBlock(common, result, findings)
 	case "pipelineMustNotUseUnsafeVariableExpansion":
@@ -266,6 +278,10 @@ func buildLegacyResult(e control.ControlEntry, result *control.AnalysisResult, p
 		return "mrApprovalSettingsResult", buildMRApprovalSettingsBlock(common, findings)
 	case "mergeRequestSettingsMustBeCompliant":
 		return "mrSettingsResult", buildMRSettingsBlock(common, findings)
+	case "tagMustBeProtected":
+		return "tagProtectionResult", buildTagProtectionBlock(common, result, findings)
+	case "numberOfProjectMembersMustRespectQuota":
+		return "projectMemberQuotaResult", buildProjectMemberQuotaBlock(common, result, findings)
 	}
 	return "", nil
 }
@@ -382,6 +398,60 @@ func buildMRSettingsBlock(c legacyCommon, findings []opaengine.Finding) map[stri
 	}
 }
 
+// buildTagProtectionBlock emits the tagMustBeProtected (ISSUE-510) block on
+// both providers. The findings are repository-level (no file/job): each
+// issue carries the tagPattern and its missingProtections. tagRules and
+// tagsChecked describe what the collection read; both stay 0 when it did
+// not run or could not read the provider.
+func buildTagProtectionBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
+	rules, tags := 0, 0
+	if result != nil {
+		p := result.Pipeline
+		if p == nil {
+			p = result.GitHubPipeline
+		}
+		if tp := p.TagProtectionOrNil(); tp != nil && tp.Known {
+			rules, tags = len(tp.Rules), len(tp.Tags)
+		}
+	}
+	return map[string]any{
+		"issues": projectFindings(findings, "job"),
+		"metrics": map[string]any{
+			"unprotectedTagPatterns": len(findings),
+			"tagRules":               rules,
+			"tagsChecked":            tags,
+		},
+		"version":   "0.1.0",
+		"ciValid":   c.CiValid,
+		"ciMissing": c.CiMissing,
+		"skipped":   c.Skipped,
+	}
+}
+
+// buildProjectMemberQuotaBlock emits the legacy JSON block for the project
+// member quota control (ISSUE-507). Findings are project-level (no file/job);
+// each issue carries role / currentCount / authorizedMin / authorizedMax from
+// f.Data, preserved by projectFindings. The metrics repeat the four counts the
+// verdict was computed over, or nothing when the listing was not read.
+func buildProjectMemberQuotaBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
+	metrics := map[string]any{}
+	if result != nil && result.MembersData != nil && result.MembersData.Known {
+		metrics["rolesOutOfQuota"] = len(findings)
+		metrics["owners"] = result.MembersData.Counts.Owners
+		metrics["maintainers"] = result.MembersData.Counts.Maintainers
+		metrics["developers"] = result.MembersData.Counts.Developers
+		metrics["total"] = result.MembersData.Counts.Total
+	}
+	return map[string]any{
+		"issues":    projectFindings(findings, "job"),
+		"metrics":   metrics,
+		"version":   "0.1.0",
+		"ciValid":   c.CiValid,
+		"ciMissing": c.CiMissing,
+		"skipped":   c.Skipped,
+	}
+}
+
 // legacyCommon carries the bookkeeping fields shared by every
 // `*Result` block: ciValid, ciMissing, skipped.
 type legacyCommon struct {
@@ -393,7 +463,8 @@ type legacyCommon struct {
 // projectFinding strips the verbose Rego-side fields (severity,
 // message, file, line) so the returned issue keeps only what the
 // legacy format documented: code, docUrl, plus whatever structured
-// payload the rule emitted (link/tag/variableName/…).
+// payload the rule emitted (link/tag/variableName/…). Under scoring-v4
+// the contextual severity comes back (see the end of the function).
 //
 // controlName is NOT repeated here: it lives once on the parent
 // *Result block (see _withControlMeta in legacyResultsByName), since
@@ -445,6 +516,15 @@ func projectFinding(f opaengine.Finding, jobKey string) map[string]any {
 			continue
 		}
 		out[k] = v
+	}
+	// Under scoring-v4 the issue carries its contextual severity next to
+	// baseSeverity (spec section 4), so a consumer never reads the registry
+	// value as the finding's severity. Same per-finding gate as SARIF:
+	// Data["baseSeverity"] is written only by AnnotateFindingsV4, and with
+	// it f.Severity holds the contextual value. Without it (v3, or a v4
+	// request that fell back to v3) the legacy shape is unchanged.
+	if _, ok := f.Data["baseSeverity"]; ok {
+		out["severity"] = f.Severity
 	}
 	return out
 }
@@ -751,6 +831,76 @@ func buildImageAuthorizedSourcesBlock(c legacyCommon, result *control.AnalysisRe
 	}
 }
 
+// componentSourceCounts counts the pipeline's `include: component:`
+// entries for componentMustComeFromAuthorizedSources (ISSUE-414). Every
+// finding is one unauthorized component, so authorized is derived by
+// subtraction. Shared by the terminal stats and the JSON block so the two
+// cannot drift apart.
+func componentSourceCounts(result *control.AnalysisResult, unauthorized int) (total, authorized int) {
+	if result != nil && result.Pipeline != nil {
+		for _, inc := range result.Pipeline.Includes {
+			if inc.Kind == "component" {
+				total++
+			}
+		}
+	}
+	return total, max(total-unauthorized, 0)
+}
+
+// functionSourceCounts counts the pipeline's `run:` step function
+// references for functionMustComeFromAuthorizedSources (ISSUE-415), and
+// those using a deprecated reference form (tracked apart from trust).
+func functionSourceCounts(result *control.AnalysisResult, unauthorized int) (total, authorized, deprecated int) {
+	if result != nil && result.Pipeline != nil {
+		for _, job := range result.Pipeline.Jobs {
+			total += len(job.Functions)
+			for _, fn := range job.Functions {
+				if fn.Deprecated {
+					deprecated++
+				}
+			}
+		}
+	}
+	return total, max(total-unauthorized, 0), deprecated
+}
+
+func buildComponentAuthorizedSourcesBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
+	unauthorized := len(findings)
+	total, authorized := componentSourceCounts(result, unauthorized)
+	return map[string]any{
+		// An include is not a job: like the other include blocks, the
+		// issues carry no `job` field.
+		"issues": projectFindings(_sortedFindings(findings), ""),
+		"metrics": map[string]any{
+			"total":        total,
+			"authorized":   authorized,
+			"unauthorized": unauthorized,
+		},
+		"version":   "0.1.0",
+		"ciValid":   c.CiValid,
+		"ciMissing": c.CiMissing,
+		"skipped":   c.Skipped,
+	}
+}
+
+func buildFunctionAuthorizedSourcesBlock(c legacyCommon, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
+	unauthorized := len(findings)
+	total, authorized, deprecated := functionSourceCounts(result, unauthorized)
+	return map[string]any{
+		"issues": projectFindings(_sortedFindings(findings), "job"),
+		"metrics": map[string]any{
+			"total":        total,
+			"authorized":   authorized,
+			"unauthorized": unauthorized,
+			"deprecated":   deprecated,
+		},
+		"version":   "0.1.0",
+		"ciValid":   c.CiValid,
+		"ciMissing": c.CiMissing,
+		"skipped":   c.Skipped,
+	}
+}
+
 // nonCompliantBranchNames collects the branches that fired ISSUE-505, read from
 // the finding's branchName payload. Not from Finding.Job: that field is a CI
 // job name, and a branch is not a job, so branch rules leave it empty.
@@ -1037,34 +1187,13 @@ func buildForbiddenVersionsBlock(c legacyCommon, result *control.AnalysisResult,
 	}
 }
 
-func buildRequirementGroupsBlock(c legacyCommon, cfg *configuration.RequiredComponentsControlConfig, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
-	var groups [][]string
-	if cfg != nil && !c.Skipped {
-		groups = cfg.RequiredGroups
-	}
-	requirementGroups, satisfied := _resolveRequirementGroups(groups, result)
-	return map[string]any{
-		"requirementGroups": requirementGroups,
-		"issues":            projectFindings(findings, ""),
-		"overriddenIssues":  []any{},
-		"metrics": map[string]any{
-			"totalGroups":       len(requirementGroups),
-			"satisfiedGroups":   satisfied,
-			"anySatisfiedGroup": len(requirementGroups) > 0 && satisfied > 0,
-			"ciInvalid":         0,
-			"ciMissing":         0,
-		},
-		"version":   "0.2.0",
-		"ciValid":   c.CiValid,
-		"ciMissing": c.CiMissing,
-		"skipped":   c.Skipped,
-	}
-}
-
-func buildRequirementGroupsTemplateBlock(c legacyCommon, cfg *configuration.RequiredTemplatesControlConfig, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
-	var groups [][]string
-	if cfg != nil && !c.Skipped {
-		groups = cfg.RequiredGroups
+// buildRequirementGroupsBlock renders the legacy requirement-groups shape
+// shared by the required-components and required-templates results. groups
+// are the configured AND-groups (nil when the control has no config); a
+// skipped control resolves no groups at all.
+func buildRequirementGroupsBlock(c legacyCommon, groups [][]string, result *control.AnalysisResult, findings []opaengine.Finding) map[string]any {
+	if c.Skipped {
+		groups = nil
 	}
 	requirementGroups, satisfied := _resolveRequirementGroups(groups, result)
 	return map[string]any{

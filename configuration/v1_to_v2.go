@@ -71,10 +71,13 @@ func controlsConfigIsZero(c ControlsConfig) bool {
 	return c.ContainerImageMustNotUseForbiddenTags == nil &&
 		c.ContainerImageMustComeFromAuthorizedSources == nil &&
 		c.BranchMustBeProtected == nil &&
+		c.TagMustBeProtected == nil &&
 		c.MergeRequestApprovalRulesMustRequireMinimumApprovals == nil &&
 		c.MergeRequestApprovalRulesMustCoverAllProtectedBranches == nil &&
 		c.MergeRequestApprovalSettingsMustBeCompliant == nil &&
 		c.MergeRequestSettingsMustBeCompliant == nil &&
+		c.NumberOfProjectMembersMustRespectQuota == nil &&
+		c.JobsMustRunOnAuthorizedRunners == nil &&
 		c.CicdVariablesMustBeProtected == nil &&
 		c.CicdVariablesMustBeMasked == nil &&
 		c.ProjectMustHaveSecurityPolicySource == nil &&
@@ -83,6 +86,8 @@ func controlsConfigIsZero(c ControlsConfig) bool {
 		c.IncludesMustNotUseForbiddenVersions == nil &&
 		c.PipelineMustIncludeComponent == nil &&
 		c.PipelineMustIncludeTemplate == nil &&
+		c.ComponentMustComeFromAuthorizedSources == nil &&
+		c.FunctionMustComeFromAuthorizedSources == nil &&
 		c.PipelineMustNotEnableDebugTrace == nil &&
 		c.PipelineMustNotUseUnsafeVariableExpansion == nil &&
 		c.SecurityJobsMustNotBeWeakened == nil &&
@@ -103,10 +108,13 @@ func controlsConfigEqual(a, b ControlsConfig) bool {
 	return a.ContainerImageMustNotUseForbiddenTags == b.ContainerImageMustNotUseForbiddenTags &&
 		a.ContainerImageMustComeFromAuthorizedSources == b.ContainerImageMustComeFromAuthorizedSources &&
 		a.BranchMustBeProtected == b.BranchMustBeProtected &&
+		a.TagMustBeProtected == b.TagMustBeProtected &&
 		a.MergeRequestApprovalRulesMustRequireMinimumApprovals == b.MergeRequestApprovalRulesMustRequireMinimumApprovals &&
 		a.MergeRequestApprovalRulesMustCoverAllProtectedBranches == b.MergeRequestApprovalRulesMustCoverAllProtectedBranches &&
 		a.MergeRequestApprovalSettingsMustBeCompliant == b.MergeRequestApprovalSettingsMustBeCompliant &&
 		a.MergeRequestSettingsMustBeCompliant == b.MergeRequestSettingsMustBeCompliant &&
+		a.NumberOfProjectMembersMustRespectQuota == b.NumberOfProjectMembersMustRespectQuota &&
+		a.JobsMustRunOnAuthorizedRunners == b.JobsMustRunOnAuthorizedRunners &&
 		a.CicdVariablesMustBeProtected == b.CicdVariablesMustBeProtected &&
 		a.CicdVariablesMustBeMasked == b.CicdVariablesMustBeMasked &&
 		a.ProjectMustHaveSecurityPolicySource == b.ProjectMustHaveSecurityPolicySource &&
@@ -115,6 +123,8 @@ func controlsConfigEqual(a, b ControlsConfig) bool {
 		a.IncludesMustNotUseForbiddenVersions == b.IncludesMustNotUseForbiddenVersions &&
 		a.PipelineMustIncludeComponent == b.PipelineMustIncludeComponent &&
 		a.PipelineMustIncludeTemplate == b.PipelineMustIncludeTemplate &&
+		a.ComponentMustComeFromAuthorizedSources == b.ComponentMustComeFromAuthorizedSources &&
+		a.FunctionMustComeFromAuthorizedSources == b.FunctionMustComeFromAuthorizedSources &&
 		a.PipelineMustNotEnableDebugTrace == b.PipelineMustNotEnableDebugTrace &&
 		a.PipelineMustNotUseUnsafeVariableExpansion == b.PipelineMustNotUseUnsafeVariableExpansion &&
 		a.SecurityJobsMustNotBeWeakened == b.SecurityJobsMustNotBeWeakened &&

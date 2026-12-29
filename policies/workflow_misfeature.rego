@@ -14,21 +14,23 @@
 package workflow_misfeature
 
 import rego.v1
+import data.lib.actions
+import data.lib.provenance
 
 deny contains finding if {
 	some i, j
 	job := input.pipeline.jobs[i]
 	action := job.uses[j]
-	startswith(action.uses, "actions/upload-artifact@")
+	actions.matches(action.uses, "actions/upload-artifact")
 	path := action.with.path
 	is_string(path)
 	_uploads_checkout_dir(path)
-	finding := {
+	finding := object.union({
 		"code":     "ISSUE-419",
 		"severity": "medium",
-		"message":  sprintf("job %q uploads the checkout directory as an artefact (path=%q) — `.git/` leaks with it, pair with ISSUE-307 to understand the risk", [job.name, path]),
+		"message":  provenance.message(sprintf("job %q uploads the checkout directory as an artefact (path=%q) \u2014 `.git/` leaks with it, pair with ISSUE-307 to understand the risk", [job.name, path]), action),
 		"job":      job.name,
-	}
+	}, provenance.fields(action))
 }
 
 _uploads_checkout_dir(path) if {

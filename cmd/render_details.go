@@ -3,12 +3,15 @@ package cmd
 import (
 	"cmp"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/getplumber/plumber/configuration"
 	"github.com/getplumber/plumber/control"
+	githubpkg "github.com/getplumber/plumber/github"
 	"github.com/getplumber/plumber/gitlab"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 	"github.com/getplumber/plumber/internal/ir"
@@ -27,6 +30,23 @@ const (
 	statSatisfiedGroups     = "Satisfied Groups"
 	statActionRefsChecked   = "Action Refs Checked"
 	statVariablesChecked    = "Variables Checked"
+	// statExempted names what a control's configuration exempted from its
+	// check (the images exemptImages let through the forbidden-tag check,
+	// the jobs exemptWorkflows / exemptJobs accept the cache write risk
+	// of), so an exemption stays visible in review instead of silently
+	// hiding what it covers.
+	statExempted = "Exempted By Configuration"
+	// statPinnedByImmutableRelease / statImmutableReleaseRefs count and
+	// name the ISSUE-701 tag refs accepted because the tag is backed by an
+	// immutable GitHub release, so a ref that looks unpinned shows why it
+	// passed.
+	statPinnedByImmutableRelease = "Pinned By Immutable Release"
+	statImmutableReleaseRefs     = "Immutable Release Refs"
+	// statPinnedByWorkflowLockfile / statWorkflowLockfile count the step
+	// refs the branch's workflow lockfile locks and say what it leaves out
+	// (reusable workflows, #542). Both appear only when the branch has one.
+	statPinnedByWorkflowLockfile = "Pinned By Workflow Lockfile"
+	statWorkflowLockfile         = "Workflow Lockfile"
 )
 
 // statLine is an alias for control.StatLine used within the cmd package.
@@ -43,8 +63,50 @@ type detailedFinding struct {
 	Message  string
 	DocURL   string
 	Location string
+	// Job and File are the finding's job and the file it is in, when it
+	// names them: the Individual findings section says where it runs.
+	Job  string
+	File string
+	// Inert is the reason Job can never run at all (control.JobSituation.Inert,
+	// looked up by job name when findingsToItems is given the run's
+	// situation): printed right after the location line so a reader sees
+	// the finding's path is theoretical, not live. Empty for a job that
+	// can run, or when no situation was available to look it up.
+	Inert string
+	// GateNote says why the finding anchors no path although its code is
+	// an entry: no outsider can make its job run, or the download it
+	// names never runs on the job's runner
+	// (control.markGatedFindings, Data "gateNote"). Printed after the
+	// location line, like Inert. Empty otherwise.
+	GateNote string
+	// EventPolicyNote says the finding keeps its severity because the
+	// repository's Actions policies could not be read
+	// (control.markEventPolicyNotes, Data "eventPolicyNote"). Printed
+	// right after GateNote. Empty otherwise.
+	EventPolicyNote string
 	// DetailLines is optional (e.g. ISSUE-505: one headline, several sub-reasons).
 	DetailLines []string
+	// Dismissed mirrors opaengine.Finding.Dismissed (#447): the platform
+	// already has this finding filed as dismissed. Still rendered, never
+	// dropped (see renderFailedControl for the tag and the count it
+	// changes).
+	Dismissed bool
+	// ContextualSeverity, Role and PathIDs are scoring-v4 only
+	// (findingsToItems sets them when the run's score actually carries
+	// the contextual formula's shape, control/score_profile.go's
+	// scoreProfileV4): the finding's severity in the context of the
+	// attack paths it anchors, gates or walks (control.ContextualSeverity),
+	// the one-line role control.FindingLine reads out loud, and the path
+	// ids control.PathIDsFor associates it with. Empty under v3, so every
+	// existing branch that only checks Code stays byte-identical.
+	ContextualSeverity string
+	Role               string
+	PathIDs            []string
+	// RoleOnPath is the finding's role relative to each path it is listed
+	// under (control.RoleOnPath), keyed by path id: the Attack paths
+	// section reads it so a finding nested under a path it does not
+	// anchor never says "Entry of" that path. Nil under v3.
+	RoleOnPath map[string]string
 }
 
 // findingGroup collects everything needed to render one per-rule
@@ -67,6 +129,11 @@ type findingGroup struct {
 	NotEvaluableReason string
 	Stats              []statLine
 	Findings           []detailedFinding
+	// Dismissed is how many of Findings are platform-dismissed (#447):
+	// still present in Findings (never dropped), counted here so
+	// renderFailedControl can show the live count separately from the
+	// dismissed one.
+	Dismissed int
 }
 
 // renderWarnings prints the run's non-fatal "could not verify" messages,
@@ -75,18 +142,28 @@ type findingGroup struct {
 // visible instead of letting it pass silently (ISSUE-228). No-op when
 // there are none.
 func renderWarnings(warnings []string) {
+	renderWarningsTo(os.Stdout, warnings)
+}
+
+// renderWarningsTo is renderWarnings on out. Under the offline switch
+// (PLUMBER_DISABLE_GITHUB_API) a token cannot help, so the token hint is
+// not printed (spec 2026-10-16 R6).
+func renderWarningsTo(out io.Writer, warnings []string) {
 	if len(warnings) == 0 {
 		return
 	}
-	fmt.Println()
-	fmt.Printf("  %s⚠ Could not verify %d item(s):%s\n", colorYellow, len(warnings), colorReset)
+	_, _ = fmt.Fprintln(out)
+	_, _ = fmt.Fprintf(out, "  %s\u26a0 Could not verify %d item(s):%s\n", colorYellow, len(warnings), colorReset)
 	for _, w := range warnings {
-		fmt.Printf("    %s•%s %s\n", colorYellow, colorReset, sanitizeTerminal(w))
+		_, _ = fmt.Fprintf(out, "    %s\u2022%s %s\n", colorYellow, colorReset, styleChain(sanitizeTerminal(w)))
+	}
+	if githubpkg.APIDisabled() {
+		return
 	}
 	// When a version stays unresolved (the authenticated read was blocked and
 	// the anonymous fallback did not succeed), a user-supplied token resolves
 	// it. Point there rather than leaving the user with a dead end (ISSUE-228).
-	fmt.Printf("    %s↳ set PLUMBER_METADATA_TOKEN (a token with public-repo read) to resolve blocked action versions — see the README.%s\n", colorYellow, colorReset)
+	_, _ = fmt.Fprintf(out, "    %s\u21b3 set PLUMBER_METADATA_TOKEN (a token with public-repo read) to resolve blocked action versions \u2014 see the README.%s\n", colorYellow, colorReset)
 }
 
 // renderApprovalRulesTierCaveat prints a caveat when an MR approval-rule
@@ -140,11 +217,11 @@ func renderDegradedCaveat(reasons []string) {
 	if len(reasons) == 0 {
 		return
 	}
-	fmt.Printf("  %s⚠ Data collection was incomplete — results may be partial:%s\n", colorYellow, colorReset)
+	fmt.Printf("  %s⚠ Data collection was incomplete, results may be partial:%s\n", colorYellow, colorReset)
 	for _, r := range reasons {
 		fmt.Printf("    %s•%s %s\n", colorYellow, colorReset, sanitizeTerminal(r))
 	}
-	fmt.Printf("    %s↳ controls with un-collected data are marked \"not evaluated\"; the letter score is withheld until the run completes cleanly.%s\n\n", colorDim, colorReset)
+	fmt.Printf("    %s↳ controls with un-collected data are listed as not evaluated; the score is withheld until the run completes cleanly.%s\n\n", colorDim, colorReset)
 }
 
 // filterGroupsForDegraded drops every group that has no findings when the
@@ -179,7 +256,7 @@ func filterGroupsForDegraded(groups []findingGroup, degraded bool) []findingGrou
 //     could not fully verify) keeps that ⚠ line beneath its name so the
 //     warning is not silently dropped (see renderPassedControlsSummary).
 //  2. Skipped controls collapse the same way, each with its skip reason.
-//  3. Failing controls keep the full detail (stats + "Issues Found"),
+//  3. Failing controls keep the full detail (stats + "Findings"),
 //     rendered least-critical first so the control with the most
 //     critical issues prints LAST — i.e. closest to the terminal prompt,
 //     the first thing the user sees without scrolling up.
@@ -187,7 +264,20 @@ func filterGroupsForDegraded(groups []findingGroup, degraded bool) []findingGrou
 // Groups with no findings, no stats and not marked skipped are dropped
 // (they would just be empty noise).
 func renderFindingGroups(groups []findingGroup) {
-	var passed, skipped, notEvaluated, failed []findingGroup
+	passed, skipped, notEvaluated, failed := bucketFindingGroups(groups)
+	sortFindingGroupsWorstLast(failed)
+
+	renderPassedControlsSummary(passed)
+	renderSkippedControlsSummary(skipped)
+	renderNotEvaluatedControlsSummary(notEvaluated)
+	renderFailedControlsSection(failed)
+}
+
+// bucketFindingGroups is renderFindingGroups' own classification switch,
+// pulled out so the scoring-v4 report flow (renderFindingGroupsV4) can
+// reuse the exact same bucketing for Passed/Skipped/Not Evaluated and only
+// diverge on how the Failed bucket renders.
+func bucketFindingGroups(groups []findingGroup) (passed, skipped, notEvaluated, failed []findingGroup) {
 	for _, g := range groups {
 		switch {
 		case g.Skipped:
@@ -204,13 +294,98 @@ func renderFindingGroups(groups []findingGroup) {
 			// else: no findings, no stats, not skipped — nothing to show.
 		}
 	}
+	return passed, skipped, notEvaluated, failed
+}
 
-	sortFindingGroupsWorstLast(failed)
+// renderFindingGroupsV4 is the contextual score's report body: the
+// passed, skipped and not-evaluated summaries render exactly as under v3,
+// then the other findings, then the attack path blocks, right above the
+// final screen that follows them. With no score (withheld) every failing
+// control's findings are individual findings, counted live, and no path
+// prints.
+func renderFindingGroupsV4(groups []findingGroup, score *control.PlumberScoreResult, findings []opaengine.Finding, opts pathBlockOptions) {
+	passed, skipped, notEvaluated, failed := bucketFindingGroups(groups)
 
 	renderPassedControlsSummary(passed)
 	renderSkippedControlsSummary(skipped)
 	renderNotEvaluatedControlsSummary(notEvaluated)
-	renderFailedControlsSection(failed)
+
+	distinct := -1
+	var paths []control.AttackPath
+	if score != nil {
+		paths = score.Paths
+		if score.OtherFindings != nil {
+			distinct = score.OtherFindings.Count
+		}
+	}
+	caps := detectTermCaps()
+	renderIndividualFindings(os.Stdout, removeFindingsShownUnderAPath(failed), distinct, caps)
+	renderPathBlocks(os.Stdout, paths, findings, caps, opts)
+	renderExemptedNote(failed)
+}
+
+// renderExemptedNote names, for each failing control, what its
+// configuration exempted (images, accepted-risk jobs). The contextual report
+// prints no stat block, and an exemption raises no finding, so without this
+// note it would leave no trace in the default report. A passing control carries the same
+// line under its ✓ (renderPassedControlsSummary).
+func renderExemptedNote(groups []findingGroup) {
+	renderStatNote(groups, statExempted, "Exempted by configuration (not checked)")
+	// The ISSUE-701 tag refs an immutable release lets through raise no
+	// finding either; they are judged, not exempted, so they get a heading
+	// of their own.
+	renderStatNote(groups, statImmutableReleaseRefs, "Accepted as pinned by an immutable release")
+	renderStatNote(groups, statWorkflowLockfile, "Accepted as pinned by a workflow lockfile")
+}
+
+// renderStatNote prints, under heading, the label stat line of every group
+// that carries one, prefixed by the group's title.
+func renderStatNote(groups []findingGroup, label, heading string) {
+	var lines []string
+	for _, g := range groups {
+		for _, s := range g.Stats {
+			if s.Label == label {
+				lines = append(lines, fmt.Sprintf("    %s•%s %s: %s", colorDim, colorReset, g.Title, s.Value))
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return
+	}
+	fmt.Println()
+	fmt.Printf("  %sℹ %s:%s\n", colorDim, heading, colorReset)
+	for _, l := range lines {
+		fmt.Println(l)
+	}
+}
+
+// removeFindingsShownUnderAPath drops, from every group's Findings, any
+// finding on a path (PathIDs set by findingsToItems from
+// control.PathIDsFor): anchored, gated or walked, the path's block already
+// tells its story. A group left with no findings is dropped entirely:
+// there is nothing left for it to report under the other findings.
+func removeFindingsShownUnderAPath(groups []findingGroup) []findingGroup {
+	out := make([]findingGroup, 0, len(groups))
+	for _, g := range groups {
+		var kept []detailedFinding
+		dismissed := 0
+		for _, f := range g.Findings {
+			if len(f.PathIDs) > 0 {
+				continue
+			}
+			kept = append(kept, f)
+			if f.Dismissed {
+				dismissed++
+			}
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		g.Findings = kept
+		g.Dismissed = dismissed
+		out = append(out, g)
+	}
+	return out
 }
 
 // renderNotEvaluatedControlsSummary prints the "Not Evaluated" section: the
@@ -260,6 +435,15 @@ func renderPassedControlsSummary(groups []findingGroup) {
 		fmt.Printf("  %s✓%s %s\n", colorGreen, colorReset, g.Title)
 		for _, s := range caveatStatLines(g) {
 			fmt.Printf("      %s%s: %s%s\n", colorYellow, s.Label, s.Value, colorReset)
+		}
+		// An exemption is a deliberate decision rather than a caveat, but
+		// it hides what it covers from the check all the same, so it stays
+		// visible; so do the tags an immutable release let through and the
+		// steps a workflow lockfile locks.
+		for _, s := range g.Stats {
+			if s.Label == statExempted || s.Label == statImmutableReleaseRefs || s.Label == statWorkflowLockfile {
+				fmt.Printf("      %s%s: %s%s\n", colorDim, s.Label, s.Value, colorReset)
+			}
 		}
 	}
 	fmt.Println()
@@ -340,6 +524,21 @@ func mrSettingsUnreadableCaveat(result *control.AnalysisResult) []statLine {
 	}}
 }
 
+// membersUnreadableCaveat returns a single caveat stat line when the member
+// listing could not be read (nil MembersData, or Known false from a 403/404,
+// the page cap or a degraded snapshot lane). The JSON status is already error
+// via StatusFor; this closes the terminal gap so the block never shows a bare
+// green pass over counts nobody read. Returns nil when the listing was read.
+func membersUnreadableCaveat(result *control.AnalysisResult) []statLine {
+	if result != nil && result.MembersData != nil && result.MembersData.Known {
+		return nil
+	}
+	return []statLine{{
+		Label: statCaveatPrefix + " Project members not evaluated",
+		Value: "the members listing could not be read: token lacks permission, GitLab answered with a server error, the project has more than 2000 members, or the platform could not collect it",
+	}}
+}
+
 // renderSkippedControlsSummary prints the "Skipped Controls" section: a
 // top-level section header followed by each skipped control with its
 // skip reason.
@@ -376,37 +575,71 @@ func renderFailedControlsSection(groups []findingGroup) {
 // renderFailedControl prints one failing control in full: a compact,
 // indented sub-header (no rule lines — those are reserved for the
 // top-level section headers so the hierarchy reads section > control),
-// the stat block, and the "Issues Found" listing with severity tag,
-// code, message and doc URL. All content is indented one level under the
+// the stat block, and the "Findings" listing with severity tag, code,
+// message and doc URL. All content is indented one level under the
 // control title.
 func renderFailedControl(g findingGroup) {
-	n := len(g.Findings)
-	count := fmt.Sprintf("%d issues", n)
-	if n == 1 {
-		count = "1 issue"
+	// The count excludes dismissed findings: they are still listed below
+	// (never silently dropped), but they are not part of the live verdict,
+	// so "1 finding" must not read as two when one of the two is dismissed.
+	n := len(g.Findings) - g.Dismissed
+	count := plural(n, "finding", "findings")
+	if g.Dismissed > 0 {
+		count = fmt.Sprintf("%s, %d dismissed", count, g.Dismissed)
 	}
 	fmt.Printf("  %s✗%s %s%s%s %s(%s)%s\n", colorRed, colorReset, colorBold, g.Title, colorReset, colorRed, count, colorReset)
 	for _, s := range g.Stats {
 		fmt.Printf("      %s: %s\n", s.Label, s.Value)
 	}
-	fmt.Printf("\n      %sIssues Found:%s\n", colorYellow, colorReset)
+	fmt.Printf("\n      %sFindings:%s\n", colorYellow, colorReset)
 	for _, f := range g.Findings {
-		tag := severityTag(f.Code)
-		fmt.Printf("        %s [%s] %s\n", tag, f.Code, sanitizeTerminal(f.Message))
-		for _, line := range f.DetailLines {
-			fmt.Printf("         └─ %s\n", sanitizeTerminal(line))
-		}
-		if f.Location != "" {
-			// The bare path is emitted last so VS Code, iTerm
-			// and similar tools detect it as a clickable
-			// file:line reference and jump straight to the job.
-			fmt.Printf("         %s↳ at %s%s\n", colorDim, sanitizeTerminal(f.Location), colorReset)
-		}
-		if f.DocURL != "" {
-			fmt.Printf("         %s↳ docs: %s%s\n", colorDim, f.DocURL, colorReset)
-		}
+		renderFindingBlock(os.Stdout, f, "        ", f.Role)
 	}
 	fmt.Println()
+}
+
+// renderFindingBlock prints one finding the way every finding listing in
+// the report prints it, indented by indent: the "[sev] [CODE] message"
+// line (with the dismissed tag), the role line when there is one, the
+// detail lines, the location and the doc URL. The Failed Controls listing
+// and the other findings both print through it (renderFailedControl).
+func renderFindingBlock(out io.Writer, f detailedFinding, indent, role string) {
+	// The registered severity's badge: only the per-control view prints
+	// through here, and the contextual report prints its findings at their
+	// contextual severity through codeGroupLines instead.
+	tag := severityTag(f.Code)
+	message := styleChain(sanitizeTerminal(f.Message))
+	if f.Dismissed {
+		message += " [dismissed on the platform]"
+	}
+	// Errors discarded: out is the terminal (os.Stdout) or a test buffer.
+	_, _ = fmt.Fprintf(out, "%s%s [%s] %s\n", indent, tag, f.Code, message)
+	if role != "" {
+		_, _ = fmt.Fprintf(out, "%s  %s\n", indent, sanitizeTerminal(role))
+	}
+	for _, line := range f.DetailLines {
+		_, _ = fmt.Fprintf(out, "%s └─ %s\n", indent, sanitizeTerminal(line))
+	}
+	if f.Location != "" {
+		// The bare path is emitted last so VS Code, iTerm
+		// and similar tools detect it as a clickable
+		// file:line reference and jump straight to the job.
+		_, _ = fmt.Fprintf(out, "%s %s↳ at %s%s\n", indent, colorDim, sanitizeTerminal(f.Location), colorReset)
+	}
+	if f.Inert != "" {
+		// Right after the location: the job the finding names cannot run
+		// at all, so this path through it is theoretical, not live.
+		_, _ = fmt.Fprintf(out, "%s %scannot run: %s%s\n", indent, colorDim, sanitizeTerminal(f.Inert), colorReset)
+	}
+	if f.GateNote != "" {
+		_, _ = fmt.Fprintf(out, "%s %s%s%s\n", indent, colorDim, sanitizeTerminal(f.GateNote), colorReset)
+	}
+	if f.EventPolicyNote != "" {
+		_, _ = fmt.Fprintf(out, "%s %s%s%s\n", indent, colorDim, sanitizeTerminal(f.EventPolicyNote), colorReset)
+	}
+	if f.DocURL != "" {
+		_, _ = fmt.Fprintf(out, "%s %s↳ docs: %s%s\n", indent, colorDim, f.DocURL, colorReset)
+	}
 }
 
 // findingGroupSeverity tallies the severities of a group's findings from
@@ -496,18 +729,92 @@ func formatFindingLocation(f opaengine.Finding) string {
 
 // detailLinesFromFinding unpacks ISSUE-505 structured reasons into CLI sub-lines.
 func detailLinesFromFinding(f opaengine.Finding) []string {
+	nested := nestedDetailLines(f)
 	if f.Code != string(control.CodeBranchNonCompliant) || f.Data == nil {
-		return nil
+		return nested
 	}
 	raw, ok := f.Data["reasons"]
 	if !ok || raw == nil {
-		return nil
+		return nested
 	}
 	lines := reasonsArrayToStrings(raw)
 	if len(lines) == 0 {
+		return nested
+	}
+	return append(nested, sortBranchProtectionDetailLines(lines)...)
+}
+
+// maxUnexpandedShown caps the unexpanded references the terminal lists
+// (spec 2026-10-16 section 7): three lines, then "and N more".
+const maxUnexpandedShown = 3
+
+var unexpandedReasonText = map[string]string{
+	ir.UnexpandedBudget:      "past the nested resolution budget",
+	ir.UnexpandedFetch:       "definition could not be fetched",
+	ir.UnexpandedExpression:  "named by an expression",
+	ir.UnexpandedAPIDisabled: "GitHub API unavailable",
+}
+
+// renderUnexpandedActions prints the references the nested resolution
+// could not expand, after the warnings.
+func renderUnexpandedActions(out io.Writer, list []ir.UnexpandedAction) {
+	if len(list) == 0 {
+		return
+	}
+	noun := "references"
+	if len(list) == 1 {
+		noun = "reference"
+	}
+	_, _ = fmt.Fprintf(out, "\n  %s%d action %s could not be expanded:%s\n", colorYellow, len(list), noun, colorReset)
+	for i, u := range list {
+		if i == maxUnexpandedShown {
+			_, _ = fmt.Fprintf(out, "    and %d more\n", len(list)-maxUnexpandedShown)
+			break
+		}
+		label := u.Uses
+		if len(u.Via) > 0 {
+			label += " via " + ir.ViaText(u.Via)
+		}
+		_, _ = fmt.Fprintf(out, "    %s (%s)\n", styleChain(sanitizeTerminal(label)), unexpandedReasonText[u.Reason])
+	}
+}
+
+// nestedDetailLines are the lines a nested finding adds under its message
+// (spec section 6): the user's step, the container line, and the nested
+// fix when its code has one and the chain starts at a remote reference
+// (under a local composite the control's own fix applies). nil for a
+// direct finding.
+func nestedDetailLines(f opaengine.Finding) []string {
+	definedIn, _ := f.Data["definedIn"].(string)
+	if definedIn == "" {
 		return nil
 	}
-	return sortBranchProtectionDetailLines(lines)
+	var out []string
+	if f.File != "" {
+		loc := reportFilePath(f.File)
+		if f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", loc, f.Line)
+		}
+		out = append(out, "pulled in by your step at "+loc)
+	}
+	if repo, ref, file, line, ok := ir.SplitDefinedIn(definedIn); ok {
+		where := "this repository"
+		if repo != "" {
+			where = repo + "@" + ref
+		}
+		out = append(out, fmt.Sprintf("defined in %s, %s line %d", where, file, line))
+	}
+	if info := control.LookupCode(control.ErrorCode(f.Code)); info != nil && info.NestedRemediation != "" && control.NestedRemediationApplies(reasonsArrayToStrings(f.Data["via"])) {
+		// When the message already closes on the nested fix
+		// (control.NestedFixMessages), the So line the message half feeds
+		// prints it, so the fix line would repeat it (spec section 6,
+		// maintainer review of PR 549). It stays for a code whose message
+		// half is a consequence or that has no dash.
+		if fix := remediationFix(info.RemediationFor(true)); !strings.HasSuffix(f.Message, consequenceDash+fix) {
+			out = append(out, "fix: "+fix)
+		}
+	}
+	return out
 }
 
 func reasonsArrayToStrings(raw interface{}) []string {
@@ -583,6 +890,18 @@ func sortBranchProtectionFindingsForDisplay(findings []opaengine.Finding) {
 	})
 }
 
+// appendExempted adds the statExempted line naming each exempted item
+// (an exempt image on a forbidden tag, an accepted-risk job) once, sorted,
+// when there is one.
+func appendExempted(lines []statLine, refs []string) []statLine {
+	if len(refs) == 0 {
+		return lines
+	}
+	refs = slices.Clone(refs)
+	slices.Sort(refs)
+	return append(lines, statLine{Label: statExempted, Value: strings.Join(slices.Compact(refs), ", ")})
+}
+
 // buildGitLabControlStats returns the legacy aggregated metrics that
 // the v0.2.x analyzer printed under each control header — the
 // "Total Images: 9 / Authorized: 9 / Unauthorized: 0" block. The
@@ -603,27 +922,49 @@ func buildGitHubControlStats(controlName string, stats *control.GitHubAnalysisSt
 	}
 	switch controlName {
 	case "containerImageMustNotUseForbiddenTags":
-		notPinned := stats.ImagesTotal - stats.ImagesPinnedByDigest
+		notPinned := stats.ImagesTotal - stats.ImagesPinnedByDigest - stats.ImagesExemptUnpinned
 		if notPinned < 0 {
 			notPinned = 0
 		}
-		return []statLine{
+		return appendExempted([]statLine{
 			{Label: statTotalImages, Value: fmt.Sprintf("%d", stats.ImagesTotal)},
 			{Label: "Pinned By Digest", Value: fmt.Sprintf("%d", stats.ImagesPinnedByDigest)},
 			{Label: "Not Pinned By Digest", Value: fmt.Sprintf("%d", notPinned)},
 			{Label: "Using Forbidden Tags", Value: fmt.Sprintf("%d", stats.ImagesUsingForbidden)},
-		}
+		}, stats.ImagesExempted)
 	case "actionsMustBePinnedByCommitSha":
-		pinned := stats.ActionRefsTotal - stats.ActionRefsUnpinned
+		immutable := len(stats.ActionRefsImmutableRelease)
+		locked := len(stats.ActionRefsWorkflowLockfile)
+		pinned := stats.ActionRefsTotal - stats.ActionRefsUnpinned - immutable - locked
 		if pinned < 0 {
 			pinned = 0
 		}
-		return []statLine{
+		lines := []statLine{
 			{Label: "Total Action Refs", Value: fmt.Sprintf("%d", stats.ActionRefsTotal+stats.ActionRefsExempt)},
 			{Label: "Pinned By SHA", Value: fmt.Sprintf("%d", pinned)},
-			{Label: "Not Pinned By SHA", Value: fmt.Sprintf("%d", stats.ActionRefsUnpinned)},
-			{Label: "Trusted-Owner Exempt", Value: fmt.Sprintf("%d", stats.ActionRefsExempt)},
+			{Label: statPinnedByImmutableRelease, Value: fmt.Sprintf("%d", immutable)},
 		}
+		if stats.WorkflowLockfilePath != "" {
+			lines = append(lines, statLine{Label: statPinnedByWorkflowLockfile, Value: fmt.Sprintf("%d", locked)})
+		}
+		lines = append(lines,
+			statLine{Label: "Not Pinned By SHA", Value: fmt.Sprintf("%d", stats.ActionRefsUnpinned)},
+			statLine{Label: "Trusted-Owner Exempt", Value: fmt.Sprintf("%d", stats.ActionRefsExempt)},
+		)
+		if stats.WorkflowLockfilePath != "" {
+			lines = append(lines, statLine{Label: statWorkflowLockfile, Value: fmt.Sprintf(
+				"%s locks %d step reference(s); reusable workflow calls are not covered by lockfiles and still need a commit SHA",
+				stats.WorkflowLockfilePath, locked)})
+		}
+		if immutable > 0 {
+			refs := make([]string, 0, immutable)
+			for _, r := range stats.ActionRefsImmutableRelease {
+				refs = append(refs, r.Uses)
+			}
+			slices.Sort(refs)
+			lines = append(lines, statLine{Label: statImmutableReleaseRefs, Value: strings.Join(slices.Compact(refs), ", ")})
+		}
+		return lines
 	case "githubActionMustComeFromAuthorizedSources":
 		// findings is the per-control list (one per unauthorized ref,
 		// including job-level reusable-workflow calls). Authorized =
@@ -694,6 +1035,15 @@ func buildGitHubControlStats(controlName string, stats *control.GitHubAnalysisSt
 			{Label: "With permissions block", Value: fmt.Sprintf("%d", withPerms)},
 			{Label: "Missing permissions block", Value: fmt.Sprintf("%d", stats.WorkflowsMissingPermissions)},
 		}
+	case "workflowsMustBeValid":
+		// WorkflowsTotal dedupes on workflow name and includes reusable
+		// callees (control/github_stats.go), so it is not a file count;
+		// read the two counters straight, with no sum pretending to be
+		// one (#517 fix round 1, Minor 2).
+		return []statLine{
+			{Label: "Workflows parsed", Value: fmt.Sprintf("%d", stats.WorkflowsTotal)},
+			{Label: "Invalid workflow files", Value: fmt.Sprintf("%d", stats.WorkflowFilesInvalid)},
+		}
 	case "workflowMustNotGrantPermissionsWriteAll":
 		return []statLine{
 			{Label: statJobsChecked, Value: fmt.Sprintf("%d", stats.JobsTotal)},
@@ -724,15 +1074,24 @@ func buildGitHubControlStats(controlName string, stats *control.GitHubAnalysisSt
 			{Label: statActionRefsChecked, Value: fmt.Sprintf("%d", stats.ActionRefsTotal)},
 			{Label: "Mutable Remote Exec Found", Value: fmt.Sprintf("%d", len(findings))},
 		}
-	case "releaseWorkflowsMustNotRestoreUntrustedCache":
-		return []statLine{
+	case "untrustedTriggersMustNotWriteCache":
+		lines := []statLine{
 			{Label: "Workflows Scanned", Value: fmt.Sprintf("%d", stats.WorkflowsTotal)},
+			{Label: "Jobs Granted Cache Write On Untrusted Triggers", Value: fmt.Sprintf("%d", len(findings))},
 		}
+		if len(stats.CacheWriteExempted) == 0 {
+			return lines
+		}
+		lines = appendExempted(lines, stats.CacheWriteExempted)
+		lines[len(lines)-1].Value += " (accepted risk: cache write granted on an untrusted trigger)"
+		return lines
 	case "pipelineMustNotEnableDebugTrace":
 		return []statLine{
 			{Label: statVariablesChecked, Value: fmt.Sprintf("%d", stats.VariableBindingsTotal)},
 			{Label: "Forbidden Found", Value: fmt.Sprintf("%d", stats.DebugTraceFound)},
 		}
+	case "mise-en-place":
+		return packageManagersStatLines(stats.MiseConfigsTotal, stats.MiseToolsTotal, len(findings))
 	case "branchMustBeProtected":
 		unprotectedMatched := stats.BranchesMatched - stats.BranchesProtected
 		if unprotectedMatched < 0 {
@@ -756,6 +1115,8 @@ func buildGitHubControlStats(controlName string, stats *control.GitHubAnalysisSt
 			})
 		}
 		return lines
+	case "jobsMustRunOnAuthorizedRunners":
+		return runnerRuleStats(findings)
 	}
 	return nil
 }
@@ -783,9 +1144,19 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 		// while the rule emits no finding for it makes the table and the
 		// findings contradict each other, and counting it as pinned is a
 		// false green.
+		// An exempt image is the same kind of abstention: neither rule
+		// judges it, so an unpinned one is not "Not Pinned By Digest".
+		var forbiddenTags, exemptImages []string
+		if pc != nil {
+			if c := pc.ControlsFor("gitlab").ContainerImageMustNotUseForbiddenTags; c != nil {
+				forbiddenTags, exemptImages = c.Tags, c.ExemptImages
+			}
+		}
 		total := 0
 		pinned := 0
 		unresolved := 0
+		exemptUnpinned := 0
+		var exempted []string
 		if result.PipelineImageData != nil {
 			total = len(result.PipelineImageData.Images)
 			for _, img := range result.PipelineImageData.Images {
@@ -793,12 +1164,20 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 					unresolved++
 					continue
 				}
-				if utils.HasDigestPin(img.Link) {
+				hasDigest := utils.HasDigestPin(img.Link)
+				if hasDigest {
 					pinned++
 				}
+				if !utils.ImageExempt(exemptImages, forbiddenTags, img.Registry, img.Name, img.Tag) {
+					continue
+				}
+				if !hasDigest {
+					exemptUnpinned++
+				}
+				exempted = append(exempted, img.Link)
 			}
 		}
-		notPinned := total - pinned - unresolved
+		notPinned := total - pinned - unresolved - exemptUnpinned
 		if notPinned < 0 {
 			notPinned = 0
 		}
@@ -821,7 +1200,7 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 		if unresolved > 0 {
 			lines = append(lines, statLine{Label: statUnresolvedImageRefs, Value: fmt.Sprintf("%d", unresolved)})
 		}
-		return lines
+		return appendExempted(lines, exempted)
 	case "containerImageMustComeFromAuthorizedSources":
 		// authorized is derived by subtraction, so anything the rule
 		// abstained on lands in it by default. An image whose reference
@@ -854,6 +1233,23 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 			lines = append(lines, statLine{Label: statUnresolvedImageRefs, Value: fmt.Sprintf("%d", unresolved)})
 		}
 		return lines
+	case "componentMustComeFromAuthorizedSources":
+		unauthorized := findingsCount
+		total, authorized := componentSourceCounts(result, unauthorized)
+		return []statLine{
+			{Label: "Total Components", Value: fmt.Sprintf("%d", total)},
+			{Label: "Authorized", Value: fmt.Sprintf("%d", authorized)},
+			{Label: "Unauthorized", Value: fmt.Sprintf("%d", unauthorized)},
+		}
+	case "functionMustComeFromAuthorizedSources":
+		unauthorized := findingsCount
+		total, authorized, deprecated := functionSourceCounts(result, unauthorized)
+		return []statLine{
+			{Label: "Total Functions", Value: fmt.Sprintf("%d", total)},
+			{Label: "Authorized", Value: fmt.Sprintf("%d", authorized)},
+			{Label: "Unauthorized", Value: fmt.Sprintf("%d", unauthorized)},
+			{Label: "Deprecated", Value: fmt.Sprintf("%d", deprecated)},
+		}
 	case "pipelineMustNotIncludeHardcodedJobs":
 		total := uint(0)
 		hardcoded := uint(0)
@@ -961,11 +1357,7 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 				resolved = g
 			}
 		}
-		satisfied := countSatisfiedGroups(resolved, result, "component")
-		return []statLine{
-			{Label: statRequirementGroups, Value: fmt.Sprintf("%d", len(resolved))},
-			{Label: statSatisfiedGroups, Value: fmt.Sprintf("%d", satisfied)},
-		}
+		return requirementGroupStats(resolved, result, "component")
 	case "pipelineMustIncludeTemplate":
 		var resolved [][]string
 		if pc != nil && pc.ControlsFor("gitlab").PipelineMustIncludeTemplate != nil {
@@ -973,11 +1365,14 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 				resolved = g
 			}
 		}
-		satisfied := countSatisfiedGroups(resolved, result, "template")
-		return []statLine{
-			{Label: statRequirementGroups, Value: fmt.Sprintf("%d", len(resolved))},
-			{Label: statSatisfiedGroups, Value: fmt.Sprintf("%d", satisfied)},
+		return requirementGroupStats(resolved, result, "template")
+	case "mise-en-place":
+		var m *ir.MiseScan
+		if result.Pipeline != nil {
+			m = result.Pipeline.Mise
 		}
+		configs, tools := control.MiseTotals(m)
+		return packageManagersStatLines(configs, tools, findingsCount)
 	case "pipelineMustNotUseDockerInDocker":
 		return []statLine{
 			{Label: statJobsChecked, Value: fmt.Sprintf("%d", jobTotal)},
@@ -1081,6 +1476,18 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 		return []statLine{
 			{Label: "Non-Compliant MR Settings", Value: fmt.Sprintf("%d", findingsCount)},
 		}
+	case "numberOfProjectMembersMustRespectQuota":
+		if lines := membersUnreadableCaveat(result); lines != nil {
+			return lines
+		}
+		c := result.MembersData.Counts
+		return []statLine{
+			{Label: "Owners", Value: fmt.Sprintf("%d", c.Owners)},
+			{Label: "Maintainers", Value: fmt.Sprintf("%d", c.Maintainers)},
+			{Label: "Developers", Value: fmt.Sprintf("%d", c.Developers)},
+			{Label: "Total Members", Value: fmt.Sprintf("%d", c.Total)},
+			{Label: "Roles Out Of Quota", Value: fmt.Sprintf("%d", findingsCount)},
+		}
 	case "branchMustBeProtected":
 		total, toProtect, protected, unprotected := _branchProtectionCounts(result, pc)
 		nonCompliant := 0
@@ -1100,6 +1507,8 @@ func buildGitLabControlStats(controlName string, result *control.AnalysisResult,
 		return []statLine{
 			{Label: "Security Policy Not Linked", Value: fmt.Sprintf("%d", findingsCount)},
 		}
+	case "jobsMustRunOnAuthorizedRunners":
+		return runnerRuleStats(findings)
 	}
 	return nil
 }
@@ -1129,7 +1538,10 @@ func _countScriptLines(result *control.AnalysisResult) int {
 		return 0
 	}
 	total := 0
-	for _, raw := range result.PipelineImageData.MergedConf.GitlabJobs {
+	for name, raw := range result.PipelineImageData.MergedConf.GitlabJobs {
+		if gitlab.IsHiddenJob(name) {
+			continue
+		}
 		for _, key := range []string{"script", "before_script", "after_script"} {
 			switch v := _readMapKey(raw, key).(type) {
 			case string:
@@ -1170,7 +1582,9 @@ func _externalIncludeCount(result *control.AnalysisResult) int {
 // owns: pipeline-level globals plus any job whose origin is the
 // project's own .gitlab-ci.yml (originType == "project" or hardcoded).
 // Imported component / template jobs are excluded — those bindings
-// belong to upstream and the user cannot remove them.
+// belong to upstream and the user cannot remove them. Hidden jobs are
+// excluded too, although ISSUE-205 reads them: what a template gives to a
+// job that runs is already counted there, and an unused one is not checked.
 func _countProjectAuthoredVariables(result *control.AnalysisResult) int {
 	if result == nil || result.PipelineImageData == nil || result.PipelineImageData.MergedConf == nil {
 		return 0
@@ -1187,7 +1601,7 @@ func _countProjectAuthoredVariables(result *control.AnalysisResult) int {
 		// Only count jobs the user authors directly; imported
 		// component / template variables fall outside this control's
 		// scope (see ISSUE-205 rule guard).
-		if hardcoded == nil || !hardcoded[name] {
+		if hardcoded == nil || !hardcoded[name] || gitlab.IsHiddenJob(name) {
 			continue
 		}
 		v := _readMapKey(raw, "variables")
@@ -1211,7 +1625,10 @@ func _countAllVariableBindings(result *control.AnalysisResult) int {
 		return 0
 	}
 	total := 0
-	for _, raw := range result.PipelineImageData.MergedConf.GitlabJobs {
+	for name, raw := range result.PipelineImageData.MergedConf.GitlabJobs {
+		if gitlab.IsHiddenJob(name) {
+			continue
+		}
 		v := _readMapKey(raw, "variables")
 		switch m := v.(type) {
 		case map[string]interface{}:
@@ -1250,7 +1667,7 @@ func _countSecurityJobs(result *control.AnalysisResult, pc *configuration.Plumbe
 	}
 	count := 0
 	for name := range result.PipelineImageData.MergedConf.GitlabJobs {
-		if _matchesAnyGlob(name, patterns) {
+		if !gitlab.IsHiddenJob(name) && _matchesAnyGlob(name, patterns) {
 			count++
 		}
 	}
@@ -1362,7 +1779,10 @@ func _countDinDServices(result *control.AnalysisResult) int {
 		return 0
 	}
 	count := 0
-	for _, raw := range result.PipelineImageData.MergedConf.GitlabJobs {
+	for name, raw := range result.PipelineImageData.MergedConf.GitlabJobs {
+		if gitlab.IsHiddenJob(name) {
+			continue
+		}
 		v := _readMapKey(raw, "services")
 		switch s := v.(type) {
 		case []interface{}:
@@ -1398,6 +1818,18 @@ func _serviceLooksLikeDind(item interface{}) bool {
 		}
 	}
 	return false
+}
+
+// requirementGroupStats renders the two stat lines shared by the
+// required-components and required-templates controls: how many AND-groups
+// were configured and how many of them the pipeline satisfies for the given
+// origin kind ("component" or "template").
+func requirementGroupStats(resolved [][]string, result *control.AnalysisResult, kind string) []statLine {
+	satisfied := countSatisfiedGroups(resolved, result, kind)
+	return []statLine{
+		{Label: statRequirementGroups, Value: fmt.Sprintf("%d", len(resolved))},
+		{Label: statSatisfiedGroups, Value: fmt.Sprintf("%d", satisfied)},
+	}
 }
 
 // countSatisfiedGroups returns how many DNF requirement groups have
@@ -1478,18 +1910,15 @@ func requiredActionReferenced(required string, pipeline *ir.NormalizedPipeline) 
 	return false
 }
 
+// actionRefMatches mirrors _ref_matches in policies/required_actions.rego: owner
+// and repository compare without case (ir.ActionName), the path after them
+// keeps its case, and a required name with its own @ref never matches.
 func actionRefMatches(reference, required string) bool {
-	if reference == "" || required == "" {
+	if reference == "" || required == "" || strings.Contains(required, "@") {
 		return false
 	}
-	normalized := reference
-	if idx := strings.Index(normalized, "@"); idx >= 0 {
-		normalized = normalized[:idx]
-	}
-	if normalized == required {
-		return true
-	}
-	return strings.HasPrefix(normalized, required+"/")
+	name, want := ir.ActionName(reference), ir.ActionName(required)
+	return name == want || strings.HasPrefix(name, want+"/")
 }
 
 func originGroupMatch(required string, data *gitlab.GitlabPipelineOriginData, kindFilter string) bool {
@@ -1518,5 +1947,51 @@ func originKindMatches(originType, kindFilter string) bool {
 		return originType != "component" && originType != "hardcoded" && originType != ""
 	default:
 		return false
+	}
+}
+
+// pathTierTag renders an attack path's tier as the same filled severity
+// badge the Issues Found listing uses for a code's registered severity
+// (renderSeverityBadge, cmd/analyze_gitlab.go): PathTier and IssueSeverity
+// share their string values ("critical"|"high"|"medium"|"low"), so the
+// tier reads straight through without a second color scheme.
+func pathTierTag(t control.PathTier) string {
+	switch t {
+	case control.TierCritical:
+		return renderSeverityBadge(control.SeverityCritical, " CRIT ")
+	case control.TierHigh:
+		return renderSeverityBadge(control.SeverityHigh, " HIGH ")
+	case control.TierMedium:
+		return renderSeverityBadge(control.SeverityMedium, " MED  ")
+	default:
+		return renderSeverityBadge(control.SeverityLow, " LOW  ")
+	}
+}
+
+// packageManagersStatLines is the stats block of
+// mise-en-place, the same on both providers.
+func packageManagersStatLines(configs, tools, issues int) []statLine {
+	return []statLine{
+		{Label: "mise Configs Checked", Value: fmt.Sprintf("%d", configs)},
+		{Label: "mise Tools Checked", Value: fmt.Sprintf("%d", tools)},
+		{Label: "Issues Found", Value: fmt.Sprintf("%d", issues)},
+	}
+}
+
+// runnerRuleStats renders jobsMustRunOnAuthorizedRunners' stat lines: the
+// runners refused (ISSUE-511) and the ones an expression decides (ISSUE-512).
+func runnerRuleStats(findings []opaengine.Finding) []statLine {
+	unauthorized, unknowable := 0, 0
+	for _, f := range findings {
+		switch f.Code {
+		case string(control.CodeRunnerUnauthorized):
+			unauthorized++
+		case string(control.CodeRunnerUnknowable):
+			unknowable++
+		}
+	}
+	return []statLine{
+		{Label: "Unauthorized Runners", Value: fmt.Sprintf("%d", unauthorized)},
+		{Label: "Runners Decided At Run Time", Value: fmt.Sprintf("%d", unknowable)},
 	}
 }

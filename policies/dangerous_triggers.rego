@@ -30,6 +30,9 @@
 package dangerous_triggers
 
 import rego.v1
+import data.lib.actions
+
+import data.lib.location
 
 dangerous_events := {
 	# pull_request_target is intentionally omitted — see ISSUE-804.
@@ -86,29 +89,155 @@ deny contains finding if {
 	# The risk is a per-job property. Collect every dangerous trigger that
 	# reaches this job and emit ONE finding listing them, rather than one
 	# duplicate finding per trigger on the same line (#235).
-	triggers := sort([t | some t in job.triggers; dangerous_events[t]])
+	triggers := sort([t | some t in job.triggers; dangerous_events[t]; not _trusted_trigger(job, t)])
 	count(triggers) > 0
-	finding := {
+	base := {
 		"code":     "ISSUE-802",
 		"severity": "critical",
 		"message":  sprintf("job %q runs under dangerous trigger(s) %s and checks out fork-controlled code — untrusted code executes with the base repo's secrets (CVE-2025-30066 pattern)", [job.name, concat(", ", triggers)]),
 		"job":      job.name,
+		"subject":  _untrusted_ref_subject(job),
+		"line":     _untrusted_checkout_line(job),
+	}
+	finding := object.union(base, _upstream_blocked_fields(job, triggers))
+}
+
+# _upstream_blocked_fields: a workflow_run job whose every upstream can only
+# be fed by pull_request_target runs an Actions policy blocks carries
+# triggersBlocked and the first upstream's evidence, which the control layer
+# reads to downgrade the finding. pull_request and workflow_run upstream
+# events are never blocked here: a pull_request upstream still makes the head
+# fork-controlled. _trusted_trigger and the triggers list are not touched.
+_upstream_blocked_fields(job, triggers) := {"triggersBlocked": true, "blockedEvidence": _upstream_evidence(job)} if {
+	triggers == ["workflow_run"]
+	upstreams := object.get(job, "workflowRunWorkflows", [])
+	count(upstreams) > 0
+	every u in upstreams {
+		_upstream_blocked(u)
+	}
+} else := {}
+
+_upstream_blocked(u) if {
+	_upstream_in_scan(u)
+	not _upstream_open(u)
+}
+
+# _upstream_open: some job of upstream u still has an untrusted event that
+# is not a blocked pull_request_target. An upstream with no untrusted event
+# at all (a push-only one) is not open.
+_upstream_open(u) if {
+	some other in input.pipeline.jobs
+	_names_workflow(other, u)
+	some t in object.get(other, "triggers", [])
+	t in _untrusted_upstream_events
+	not _blocked_prt(other, t)
+}
+
+_blocked_prt(other, "pull_request_target") if "pull_request_target" in object.get(other, "blockedTriggers", [])
+
+_upstream_evidence(job) := evs[0] if {
+	evs := [object.get(other, "eventPolicyEvidence", "") |
+		some u in object.get(job, "workflowRunWorkflows", [])
+		some other in input.pipeline.jobs
+		_names_workflow(other, u)
+		"pull_request_target" in object.get(other, "blockedTriggers", [])
+	]
+	count(evs) > 0
+} else := ""
+
+# _untrusted_checkout_line: the line of the checkout step whose ref is the
+# finding's subject (#572), the first one when several check it out.
+_untrusted_checkout_line(job) := location.first({object.get(action, "line", 0) |
+	some action in job.uses
+	_untrusted_ref_subject(job) in _untrusted_refs(action)
+})
+
+# _trusted_trigger: a workflow_run trigger whose upstream workflows
+# (on.workflow_run.workflows) are all in the scan and none can run on a
+# pull request: the triggering run's head is then a commit of the
+# repository's own branches, not fork code. An upstream that is itself
+# triggered by workflow_run is not trusted (its own head can come from a
+# pull request run further up), and neither is an upstream the scan does
+# not hold, nor a trigger that names no upstream at all.
+_trusted_trigger(job, "workflow_run") if {
+	upstreams := object.get(job, "workflowRunWorkflows", [])
+	count(upstreams) > 0
+	every u in upstreams {
+		_upstream_in_scan(u)
+		not _upstream_untrusted(u)
 	}
 }
+
+_untrusted_upstream_events := {"pull_request", "pull_request_target", "workflow_run"}
+
+_upstream_in_scan(u) if {
+	some other in input.pipeline.jobs
+	_names_workflow(other, u)
+}
+
+_upstream_untrusted(u) if {
+	some other in input.pipeline.jobs
+	_names_workflow(other, u)
+	some t in object.get(other, "triggers", [])
+	t in _untrusted_upstream_events
+}
+
+# _names_workflow: GitHub matches workflow_run's workflows by workflow
+# name, and a workflow with no name by its file path.
+_names_workflow(job, u) if object.get(job, "workflowName", "") == u
+
+_names_workflow(job, u) if {
+	object.get(job, "workflowName", "") == ""
+	origin := object.get(job, "originFile", "")
+	origin != ""
+	_path_names(origin, u)
+}
+
+_path_names(origin, u) if origin == u
+
+_path_names(origin, u) if endswith(origin, concat("", ["/", u]))
+
+# _untrusted_ref_subject: the fork-controlled ref the job checks out,
+# "${{ }}" removed, the smallest one when several checkouts match.
+_untrusted_ref_subject(job) := s if {
+	s := min({ref | some action in job.uses; some ref in _untrusted_refs(action)})
+} else := ""
 
 # A job checks out untrusted code when an actions/checkout step pins
 # its `ref:` to a fork / PR-controlled value.
 _checks_out_untrusted_code(job) if {
 	some action in job.uses
-	startswith(action.uses, "actions/checkout@")
+	count(_untrusted_refs(action)) > 0
+}
+
+# _untrusted_refs: the fork-controlled refs an actions/checkout step can
+# check out: its `ref:` as written, "${{ }}" removed, else what the step
+# output, job output or env variable it reads holds (refSources, #747). An
+# output set under a guard is empty when the guard does not hold, so its
+# source is left out.
+_untrusted_refs(action) := {_unwrapped(ref)} if {
+	actions.matches(action.uses, "actions/checkout")
 	ref := action.with.ref
 	is_string(ref)
+	_untrusted_ref(ref)
+} else := {source.ref |
+	actions.matches(action.uses, "actions/checkout")
+	some source in object.get(action, "refSources", [])
+	_untrusted_ref(source.ref)
+	not _guarded(object.get(source, "conditions", []))
+}
+
+_untrusted_ref(ref) if {
 	some p in untrusted_ref_patterns
 	regex.match(p, ref)
 }
 
-_has_guard(job) if {
-	some cond in job.conditions
+_unwrapped(ref) := trim_space(trim_suffix(trim_prefix(ref, "${{"), "}}"))
+
+_has_guard(job) if _guarded(job.conditions)
+
+_guarded(conditions) if {
+	some cond in conditions
 	some p in guard_patterns
 	regex.match(p, cond)
 }

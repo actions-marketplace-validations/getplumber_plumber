@@ -1,12 +1,15 @@
 package utils
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/sirupsen/logrus"
 )
 
 // GitRemoteInfo contains parsed information from a git remote URL.
@@ -92,18 +95,110 @@ func hasGitHubWorkflows(repoRoot string) bool {
 	return false
 }
 
+// gitCommand builds a git invocation scoped to dir with dir declared as safe.directory (#464).
+// -c is protected configuration, so git honors safe.directory from it even when the repository
+// is owned by another uid (the GitLab docker executor clones $CI_PROJECT_DIR as root while the
+// image runs as uid 65532); git >= 2.35.2 otherwise refuses with "detected dubious ownership".
+// The single inspected directory is named, never '*': the trust decision stays as narrow as the
+// question being asked.
+//
+// An empty dir means "run wherever the process already is" (a cwd caller whose os.Getwd failed),
+// and the -c argument is then omitted entirely rather than emitted empty: `safe.directory=` with
+// an empty value is git's documented way to RESET the list, so passing it would discard whatever
+// entries a real global config carries instead of adding one.
+func gitCommand(dir string, args ...string) *exec.Cmd {
+	full := args
+	if dir != "" {
+		full = append([]string{"-c", "safe.directory=" + dir}, args...)
+	}
+	cmd := exec.Command("git", full...)
+	cmd.Dir = dir
+	return cmd
+}
+
+// credentialInURL matches a URL's userinfo segment: everything between "://" and the "@" that
+// closes it. Deliberately greedy about what counts as userinfo (any run of characters that is
+// not a slash, another "@" or whitespace) and blind to what it means: a bare
+// `https://<token>@host` carries a secret in the position an ordinary user name occupies, so
+// telling the two apart is guesswork a log line does not need to attempt.
+var credentialInURL = regexp.MustCompile(`://[^/@\s]+@`)
+
+// redactCredentials rewrites every `://<userinfo>@` segment of s to `://***@`, so a remote URL
+// echoed back by git cannot carry a token into a log line. Everything else is left byte for
+// byte: the point of logging git's own message is that it is git's own message.
+func redactCredentials(s string) string {
+	return credentialInURL.ReplaceAllString(s, "://***@")
+}
+
+// runGit runs a gitCommand and returns its trimmed stdout. On failure it logs the first stderr
+// line (#464): before this, a dubious-ownership refusal and "not a git repository" were
+// indistinguishable to every caller, and platform mode silently lost five controls on the
+// default executor with nothing in the job log to explain it.
+//
+// Two cases are routine, expected and log at Debug rather than Warn (`plumber analyze` runs at
+// Warn by default, and the wizard runs in front of a user): "not a git repository", which is every
+// plumber invocation outside a checkout, and a failure with NOTHING on stderr, which is how git
+// reports a question with no answer - `config --get remote.origin.url` in a repository that has no
+// origin exits 1 and says nothing. Warning about the latter printed an empty message mid-wizard.
+// Any other failure, dubious ownership included, is unexpected in a real checkout and logs at Warn.
+//
+// The logged stderr line goes through redactCredentials, which covers the credentials git echoes
+// back from a remote URL. That is the ONLY redaction here, so this helper must not be used for a
+// network-touching git command (fetch, ls-remote, clone, push) without extending it: those
+// commands report far more of their inputs on failure - proxy settings, request headers, an
+// askpass-supplied credential - and none of that is covered today. The local inspections it
+// serves (remote get-url, rev-parse) print the repository path and, at most, the configured
+// remote URL.
+func runGit(dir string, args ...string) (string, error) {
+	cmd := gitCommand(dir, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		first := redactCredentials(strings.SplitN(strings.TrimSpace(stderr.String()), "\n", 2)[0])
+		entry := logrus.WithFields(logrus.Fields{"dir": dir, "args": strings.Join(args, " ")})
+		switch {
+		case first == "":
+			entry.Debugf("git %s failed with no output", strings.Join(args, " "))
+		case strings.Contains(first, "not a git repository"):
+			entry.Debugf("git %s failed: %s", strings.Join(args, " "), first)
+		default:
+			entry.Warnf("git %s failed: %s", strings.Join(args, " "), first)
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// GitOutput runs a read-only git command in dir and returns its trimmed stdout, with the same
+// safe.directory declaration and the same failure diagnostics every git shell-out in this package
+// gets. It exists so that a caller outside this package (`plumber init`, reading the origin
+// remote) does not reach for exec.Command directly and quietly reintroduce #464: a raw invocation
+// is refused on a checkout owned by another uid, and says nothing about why.
+//
+// The contract on runGit applies unchanged: local inspections only, never a network-touching git
+// command.
+func GitOutput(dir string, args ...string) (string, error) {
+	return runGit(dir, args...)
+}
+
 // DetectGitRemote attempts to detect GitLab URL and project path from git remote.
 // It tries the "origin" remote first.
 // Returns nil if detection fails (not a git repo, no remote, not a GitLab URL, etc.)
 func DetectGitRemote() *GitRemoteInfo {
-	// Try to get the origin remote URL
-	cmd := exec.Command("git", "remote", "get-url", "origin")
-	output, err := cmd.Output()
+	// Try to get the origin remote URL.
+	//
+	// The declared directory is the process cwd, and git matches safe.directory against the
+	// WORKTREE ROOT, not the directory it was started in: a run from a subdirectory of a
+	// foreign-owned clone is therefore still refused. That is not the #464 scenario (a CI job
+	// runs at the project root, which is exactly what gets declared here), and walking up to the
+	// root before declaring it is a possible follow-up rather than something this needs.
+	dir, _ := os.Getwd()
+	remoteURL, err := runGit(dir, "remote", "get-url", "origin")
 	if err != nil {
 		return nil
 	}
 
-	remoteURL := strings.TrimSpace(string(output))
 	if remoteURL == "" {
 		return nil
 	}
@@ -129,12 +224,14 @@ func DetectGitRemote() *GitRemoteInfo {
 // DetectGitRepoRoot returns the absolute path to the root of the current git repository.
 // Returns an empty string if not in a git repository.
 func DetectGitRepoRoot() string {
-	cmd := exec.Command("git", "rev-parse", "--show-toplevel")
-	output, err := cmd.Output()
+	// Same cwd caveat as DetectGitRemote: safe.directory is matched on the worktree root, so this
+	// declaration only covers a run started at the root itself.
+	dir, _ := os.Getwd()
+	out, err := runGit(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(output))
+	return out
 }
 
 // DetectGitHeadSHA returns the full commit SHA of HEAD at repoRoot.
@@ -146,12 +243,11 @@ func DetectGitHeadSHA(repoRoot string) string {
 	if repoRoot == "" {
 		return ""
 	}
-	cmd := exec.Command("git", "-C", repoRoot, "rev-parse", "HEAD")
-	output, err := cmd.Output()
+	out, err := runGit(repoRoot, "rev-parse", "HEAD")
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(output))
+	return out
 }
 
 // ParseGitRemoteURL parses a git remote URL and extracts host and project path.
@@ -176,14 +272,31 @@ func ParseGitRemoteURL(remoteURL string) *GitRemoteInfo {
 		return newGitRemoteInfo(matches[1], matches[2])
 	}
 
-	// Try HTTPS format: https://host[:port]/path.git
-	httpsRegex := regexp.MustCompile(`^https?://([^/]+)/(.+?)(?:\.git)?$`)
+	// Try HTTPS format: https://[userinfo@]host[:port]/path.git
+	//
+	// A CI runner clones with the job token embedded as userinfo
+	// (gitlab-ci-token:<token>@host on GitLab, x-access-token:<token>@host
+	// on GitHub), and the optional `(?:[^/]*@)?` drops it before the host
+	// is captured (platform row 51): a host that kept it would never equal
+	// the plain server URL the pipeline is configured with, so the checkout
+	// would never be recognized as the analyzed project and the include
+	// controls that depend on that match would never evaluate. Every field
+	// this constructs (Host, URL) flows through newGitRemoteInfo, so every
+	// consumer inherits the fix. The group is greedy up to the LAST "@" before
+	// the first "/", so an unencoded "@" inside the password still leaves the
+	// bare host behind instead of splitting the password off as a bogus host.
+	httpsRegex := regexp.MustCompile(`^https?://(?:[^/]*@)?([^/]+)/(.+?)(?:\.git)?$`)
 	if matches := httpsRegex.FindStringSubmatch(remoteURL); matches != nil {
 		return newGitRemoteInfo(matches[1], matches[2])
 	}
 
-	// Try Git protocol format: git://host[:port]/path.git
-	gitRegex := regexp.MustCompile(`^git://([^/:]+)(?::\d+)?/(.+?)(?:\.git)?$`)
+	// Try Git protocol format: git://[userinfo@]host[:port]/path.git
+	//
+	// The git:// protocol carries no authentication of its own, so userinfo
+	// here is not a known real-world case, but stripping it defensively
+	// keeps this branch consistent with the HTTPS one instead of relying on
+	// that absence. Same last-"@" greediness as the HTTPS branch above.
+	gitRegex := regexp.MustCompile(`^git://(?:[^/]*@)?([^/:]+)(?::\d+)?/(.+?)(?:\.git)?$`)
 	if matches := gitRegex.FindStringSubmatch(remoteURL); matches != nil {
 		return newGitRemoteInfo(matches[1], matches[2])
 	}

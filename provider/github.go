@@ -21,7 +21,7 @@ type GitHubProvider struct{}
 func (p *GitHubProvider) Name() string { return "github" }
 
 func (p *GitHubProvider) Controls(pc *configuration.PlumberConfig) []control.ControlEntry {
-	return control.GitHubControls(pc)
+	return control.RunControls(pc, configuration.ProviderGitHub)
 }
 
 func (p *GitHubProvider) ComputeCompliance(result *control.AnalysisResult, conf *configuration.Configuration) (float64, int) {
@@ -32,7 +32,7 @@ func (p *GitHubProvider) ComputeCompliance(result *control.AnalysisResult, conf 
 		return 0.0, 0
 	}
 	findingsByControl := control.FindingsByControl(result.Findings)
-	entries := control.GitHubControls(conf.PlumberConfig)
+	entries := control.RunControls(conf.PlumberConfig, configuration.ProviderGitHub)
 	control.MarkSkippedByFilter(entries, conf.ControlsFilter, conf.SkipControlsFilter)
 	totalPct := 0.0
 	considered := 0
@@ -92,15 +92,33 @@ func noControlsAwareGitHubCompliance(result *control.AnalysisResult, conf *confi
 	return pbom.BuildGitHubPBOMCompliance(result)
 }
 
-func (p *GitHubProvider) WritePBOM(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool) error {
+// GitHubPBOMDocument builds the GitHub bill of materials of a run: the
+// container images, the actions and the reusable-workflow calls of the
+// normalized workflow model, each enriched with the flags the run's findings
+// assert. It is the one composition of the GitHub generator, shared by the
+// --pbom artifacts (which stamp the score and the platform block on top) and
+// the platform push's bom section, so the two can never disagree about what
+// the pipeline uses. The findings are read from result as given: a
+// platform-mode caller passes the policy runs' union. A nil conf reads as
+// an empty configuration (github.com, no branch, controls on).
+func GitHubPBOMDocument(result *control.AnalysisResult, conf *configuration.Configuration) *pbom.PBOM {
+	if conf == nil {
+		conf = &configuration.Configuration{}
+	}
 	host := conf.GithubAPIHost
 	if host == "" {
 		host = "github.com"
 	}
-	gen := pbom.NewGitHubGenerator(result.ProjectPath, host, conf.Branch).
-		WithGitHubComplianceData(noControlsAwareGitHubCompliance(result, conf))
-	bom := gen.GenerateFromGitHubIR(result.GitHubPipeline)
+	return pbom.NewGitHubGenerator(result.ProjectPath, host, conf.Branch).
+		WithGitHubComplianceData(noControlsAwareGitHubCompliance(result, conf)).
+		WithCommit(result.ArtifactCommitSHA, result.ArtifactRef).
+		GenerateFromGitHubIR(result.GitHubPipeline)
+}
+
+func (p *GitHubProvider) WritePBOM(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool, platform *pbom.PlatformSummary) error {
+	bom := GitHubPBOMDocument(result, conf)
 	bom.PlumberScore = pbom.BuildPlumberScoreSummary(score, scoreMode)
+	bom.ApplyPlatformSummary(platform)
 
 	f, err := os.Create(filePath)
 	if err != nil {
@@ -112,15 +130,10 @@ func (p *GitHubProvider) WritePBOM(result *control.AnalysisResult, conf *configu
 	return enc.Encode(bom)
 }
 
-func (p *GitHubProvider) WritePBOMCycloneDX(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool) error {
-	host := conf.GithubAPIHost
-	if host == "" {
-		host = "github.com"
-	}
-	gen := pbom.NewGitHubGenerator(result.ProjectPath, host, conf.Branch).
-		WithGitHubComplianceData(noControlsAwareGitHubCompliance(result, conf))
-	bom := gen.GenerateFromGitHubIR(result.GitHubPipeline)
+func (p *GitHubProvider) WritePBOMCycloneDX(result *control.AnalysisResult, conf *configuration.Configuration, filePath string, score *control.PlumberScoreResult, scoreMode bool, platform *pbom.PlatformSummary) error {
+	bom := GitHubPBOMDocument(result, conf)
 	bom.PlumberScore = pbom.BuildPlumberScoreSummary(score, scoreMode)
+	bom.ApplyPlatformSummary(platform)
 	cdx := bom.ToCycloneDX("")
 
 	f, err := os.Create(filePath)
@@ -144,5 +157,6 @@ func (p *GitHubProvider) CIEnvVars() CIEnvMapping {
 		ServerURL: "GITHUB_SERVER_URL",
 		RepoPath:  "GITHUB_REPOSITORY",
 		CommitSHA: "GITHUB_SHA",
+		RefName:   "GITHUB_REF_NAME",
 	}
 }

@@ -34,7 +34,7 @@ func TestMRApprovalMinApprovalsConfigContract(t *testing.T) {
 		},
 	}
 	count502 := func(engineCfg map[string]any) int {
-		findings, err := engine.Evaluate(context.Background(), pipeline, engineCfg)
+		findings, err := evaluateStrict(engine, context.Background(), pipeline, engineCfg)
 		if err != nil {
 			t.Fatalf("evaluate: %v", err)
 		}
@@ -54,7 +54,7 @@ func TestMRApprovalMinApprovalsConfigContract(t *testing.T) {
 			Enabled:                  boolPtr(true),
 			MinimumRequiredApprovals: intPtr(2),
 		},
-	})
+	}, "")
 	if _, ok := cfg2["mergeRequestApprovalRulesMustRequireMinimumApprovals"]; !ok {
 		t.Fatal("buildEngineConfig did not project a mergeRequestApprovalRulesMustRequireMinimumApprovals block")
 	}
@@ -68,7 +68,7 @@ func TestMRApprovalMinApprovalsConfigContract(t *testing.T) {
 		MergeRequestApprovalRulesMustRequireMinimumApprovals: &configuration.MRApprovalRulesMinApprovalsControlConfig{
 			Enabled: boolPtr(true),
 		},
-	})
+	}, "")
 	if n := count502(cfgNil); n != 0 {
 		t.Fatalf("min unset (treated as 0): expected 0 ISSUE-502, got %d", n)
 	}
@@ -99,7 +99,7 @@ func TestMRApprovalSettingsConfigContract(t *testing.T) {
 		},
 	}
 	deviations503 := func(engineCfg map[string]any) []any {
-		findings, err := engine.Evaluate(context.Background(), pipeline, engineCfg)
+		findings, err := evaluateStrict(engine, context.Background(), pipeline, engineCfg)
 		if err != nil {
 			t.Fatalf("evaluate: %v", err)
 		}
@@ -124,7 +124,7 @@ func TestMRApprovalSettingsConfigContract(t *testing.T) {
 			RequireReAuthToApprove:          boolPtr(true),
 			BehaviorWhenCommitIsAdded:       strPtr(ir.MRApprovalBehaviorRemoveAllApprovals),
 		},
-	})
+	}, "")
 	if _, ok := cfgAll["mergeRequestApprovalSettingsMustBeCompliant"]; !ok {
 		t.Fatal("buildEngineConfig did not project a mergeRequestApprovalSettingsMustBeCompliant block")
 	}
@@ -139,7 +139,7 @@ func TestMRApprovalSettingsConfigContract(t *testing.T) {
 			Enabled:                 boolPtr(true),
 			PreventApprovalByAuthor: boolPtr(true),
 		},
-	})
+	}, "")
 	devs := deviations503(cfgOne)
 	if len(devs) != 1 || devs[0] != "preventApprovalByAuthor" {
 		t.Fatalf("one expectation set: expected exactly [preventApprovalByAuthor], got %v", devs)
@@ -172,10 +172,12 @@ func TestMRSettingsConfigContract(t *testing.T) {
 			ResolveOutdatedDiffDiscussions:  false,
 			PrintingMergeRequestLinkEnabled: false,
 			RemoveSourceBranchAfterMerge:    false,
+			PipelinesMustSucceed:            false,
+			AllThreadsMustBeResolved:        false,
 		},
 	}
 	deviations506 := func(engineCfg map[string]any) []any {
-		findings, err := engine.Evaluate(context.Background(), pipeline, engineCfg)
+		findings, err := evaluateStrict(engine, context.Background(), pipeline, engineCfg)
 		if err != nil {
 			t.Fatalf("evaluate: %v", err)
 		}
@@ -188,8 +190,8 @@ func TestMRSettingsConfigContract(t *testing.T) {
 		return nil
 	}
 
-	// All eight expectations set (each the opposite of the pipeline's value),
-	// via the REAL buildEngineConfig projection: all eight must deviate.
+	// All ten expectations set (each the opposite of the pipeline's value),
+	// via the REAL buildEngineConfig projection: all ten must deviate.
 	cfgAll := buildEngineConfig(&configuration.ControlsConfig{
 		MergeRequestSettingsMustBeCompliant: &configuration.MRSettingsControlConfig{
 			Enabled:                         boolPtr(true),
@@ -201,13 +203,15 @@ func TestMRSettingsConfigContract(t *testing.T) {
 			ResolveOutdatedDiffDiscussions:  boolPtr(true),
 			PrintingMergeRequestLinkEnabled: boolPtr(true),
 			RemoveSourceBranchAfterMerge:    boolPtr(true),
+			PipelinesMustSucceed:            boolPtr(true),
+			AllThreadsMustBeResolved:        boolPtr(true),
 		},
-	})
+	}, "")
 	if _, ok := cfgAll["mergeRequestSettingsMustBeCompliant"]; !ok {
 		t.Fatal("buildEngineConfig did not project a mergeRequestSettingsMustBeCompliant block")
 	}
-	if devs := deviations506(cfgAll); len(devs) != 8 {
-		t.Fatalf("all 8 expectations through the real config projection: expected 8 deviations, got %v — the struct->map->rego key contract is broken", devs)
+	if devs := deviations506(cfgAll); len(devs) != 10 {
+		t.Fatalf("all 10 expectations through the real config projection: expected 10 deviations, got %v, the struct->map->rego key contract is broken", devs)
 	}
 
 	// Only one expectation set -> exactly that one deviation: unset fields must
@@ -217,7 +221,7 @@ func TestMRSettingsConfigContract(t *testing.T) {
 			Enabled:     boolPtr(true),
 			MergeMethod: strPtr("ff"),
 		},
-	})
+	}, "")
 	devs := deviations506(cfgOne)
 	if len(devs) != 1 || devs[0] != "mergeMethod" {
 		t.Fatalf("one expectation set: expected exactly [mergeMethod], got %v", devs)

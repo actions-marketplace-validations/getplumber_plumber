@@ -28,7 +28,6 @@ Both read it from one place, the public package
 | `identity.Fingerprint(f)` | the short hash of exactly what `Of` selected |
 | `identity.Declared(code)` | a code's declared identity field names, in hash order (see The declared fields below) |
 | `identity.DeclaredCodes()` | every code that has a declaration |
-| `identity.SubjectKeys()` | **deprecated**: the retired v3 subject-key priority list; recipe v4 does not consult it |
 | `identity.RecipeVersion` | the version of the selection |
 | `identity.FromMap(m)` | a finding read back from Plumber's serialized JSON, when that JSON is a whole finding rather than an exported issue entry (see below) |
 
@@ -36,7 +35,7 @@ The two sides never have to agree on a hash, only on the selection.
 
 ### The recipe version
 
-`identity.RecipeVersion` is currently **4**. Store it next to anything you key
+`identity.RecipeVersion` is currently **8**. Store it next to anything you key
 off the selection.
 
 It tracks identity **outcomes**, not just the code in the package, so it moves
@@ -64,6 +63,10 @@ signal.
 | 2 | Eleven finding blocks that had no structured key, or that smuggled their subject through the `job` field, now name what they are about: ISSUE-401 (`hardcodedJob`), ISSUE-402 GitLab / ISSUE-403 / ISSUE-404 (`includePath`), ISSUE-405 / ISSUE-406 (`templatePath`), ISSUE-408 / ISSUE-409 (`componentPath`), ISSUE-417 (`requiredAction`), and ISSUE-501 / ISSUE-505 keep `branchName` while dropping `job`. Ten of the eleven also dropped `job`; ISSUE-401's `job` is a real job name and was kept. The algorithm is unchanged; their fingerprints are not. |
 | 3 | `file` is normalized to a repository-relative path before hashing. It was previously the collector's absolute path, so the same finding carried a different identity depending on whether it was scanned on a laptop or on a runner. Every finding whose file was recorded absolutely is re-keyed once. |
 | 4 | Per-code declarations (`finding/identity/declarations.go`) replace the global subject-key priority list: every registered code now names its own ordered identity fields instead of the recipe picking one field by priority at hash time. The canonical form is uniformly `key=value` per declared field, where v3 rendered `code` / `file` / `job` / `step` bare and only the subject as `key=value`; every fingerprint value changed at this bump, even for the codes whose selected fields did not change. No registered code keys on its prose: the 29 GitHub controls that measured onto `message` were moved onto the subject their rule emits (`uses`, `variableName`, `condition`, `ecosystem`) or onto canonical coordinates alone (`{file, job}`, `{file}`, or the `{}` per-repository singleton) where the finding is inherently one per job, per file, or per repository. The `message` fallback remains only as the backstop for an undeclared code, which the parity test makes unreachable. |
+| 5 | ISSUE-406 and ISSUE-409 (the forbidden override of a required template / component) gain `overrideFingerprint`, the digest the collector computes over the override content. Their identity was the required path alone, so every override of one template was the same issue forever and a decision taken on one override silently carried over to whatever the override became next. With the fingerprint in the key, the identity moves exactly when the overriding content moves, and only then: a dismissal covers only the override content it was made on. Every ISSUE-406 and ISSUE-409 finding re-keys once at this bump. |
+| 6 | ISSUE-405, ISSUE-408 and ISSUE-417 (missing required template / component / action) become singletons (`{}`): one finding per rule evaluation, the code alone is the identity. The missing entries now travel as data (`missingGroups`, one list per alternative) instead of shaping the identity, so a dismissal survives changes to the missing set. Every ISSUE-405, ISSUE-408 and ISSUE-417 finding re-keys once at this bump. |
+| 7 | ISSUE-705 flags a job granted cache write (`cache-mode: write`) on an untrusted trigger instead of a release job's cache restore, and keys on `{file, job}`: one cache-mode in effect per job. ISSUE-717 is retired. Every ISSUE-705 finding re-keys once at this bump (issue #533). |
+| 8 | The uses-keyed GitHub codes (ISSUE-306, ISSUE-307, ISSUE-310, ISSUE-402, ISSUE-421, ISSUE-701, ISSUE-702, ISSUE-703, ISSUE-707, ISSUE-708, ISSUE-709, ISSUE-711, ISSUE-713 to ISSUE-716, ISSUE-804) gain `via` as an **optional** key, the first of the recipe: it is appended after the declared fields only when the finding carries a chain, the containers a nested `uses` entry was reached through. No finding re-keys at this bump: every direct finding hashes byte for byte as under recipe 7, and only nested findings, new with this recipe, carry the pair. ISSUE-302 (also uses-keyed) stays out: its rule is job-level on a reusable call, and the caller-prefixed job name already separates one call path from another. See [Recipe 8: the optional via key](#recipe-8-the-optional-via-key). |
 
 The SARIF `partialFingerprints["plumber/v1"]` key is the name of that SARIF
 entry, not the recipe version. It stays at `v1` across bumps, because renaming
@@ -78,10 +81,40 @@ fingerprint = sha256( code \n key1=value1 \n key2=value2 \n ... )  -> hex, first
 
 `key1=value1, key2=value2, ...` are the declared fields of the finding's code
 (`finding/identity/declarations.go`), in declared order, each rendered as
-`key=value` even when the value is empty (`key=`). There is no conditional
-segment: a declared field always contributes a pair, present or not, so two
-findings of the same code either agree on every pair or differ on at least
-one.
+`key=value` even when the value is empty (`key=`). A declared field always
+contributes a pair, present or not, so two findings of the same code either
+agree on every declared pair or differ on at least one. The one conditional
+segment is an optional key (recipe 8, below), appended after the declared
+pairs only when the finding carries a value for it.
+
+### Recipe 8: the optional via key
+
+A GitHub action step can run inside a composite action or a reusable workflow
+of another repository (monorepo spec 2026-10-16, nested actions resolution).
+Such a nested finding carries `via`, the chain of containers it was reached
+through, outermost first. The uses-keyed codes list `via` in
+`optionalDeclarations` (`finding/identity/declarations.go`, read with
+`identity.OptionalDeclared`): when the chain is non-empty it renders as one
+more pair, `via=<entries joined with " > ">`, after the declared ones. When it
+is empty or absent no pair is rendered at all, unlike a declared field, so a
+direct finding has exactly its recipe 7 pairs and its recipe 7 fingerprint.
+A consumer holding recipe 7 values can re-stamp them as recipe 8 with no
+exclusion list.
+
+The worked example is the reproduction of the spec: workflow A uses B, B uses
+C and D, D uses E, and C uses E too, all in job `ci/nested` of
+`.github/workflows/ci.yml`, every ref `@main`, code ISSUE-701:
+
+| Finding | `via` pair | Fingerprint |
+| --- | --- | --- |
+| `uses=thomasboni/nested-actions-b@main` (direct) | none | `3d9f11bfd8c3bf94` (its recipe 7 value) |
+| `uses=thomasboni/nested-actions-c@main` | `via=thomasboni/nested-actions-b@main` | `4fe90b2a1fdc935d` |
+| `uses=thomasboni/nested-actions-d@main` | `via=thomasboni/nested-actions-b@main` | `10abe70c4cd930e4` |
+| `uses=thomasboni/nested-actions-e@main` | `via=thomasboni/nested-actions-b@main > thomasboni/nested-actions-d@main` | `a3d46c9354db3be5` |
+| `uses=thomasboni/nested-actions-e@main` | `via=thomasboni/nested-actions-b@main > thomasboni/nested-actions-c@main` | `7a5b5a96dd7121a8` |
+
+The two E findings share code, file, job, uses and step: the chain is the only
+field that tells the two paths apart, so they are two stable findings.
 
 ### The paths
 
@@ -140,7 +173,7 @@ Finding as emitted by the rule
 the finding's canonical `Job` field rather than the `Data` payload bag. Most
 codes declare it, but nothing in the mechanism requires it: the repository-
 and file-level GitHub checks whose finding is not about a job leave it out
-(`{file}` for ISSUE-418 / ISSUE-422, `{file, ecosystem}` for the dependabot
+(`{file}` for ISSUE-418 / ISSUE-422 / ISSUE-423, `{file, ecosystem}` for the dependabot
 checks, the `{}` singleton for ISSUE-601 / ISSUE-903 / ISSUE-904 / ISSUE-905), and a code
 whose declaration does not name `job` does not hash on it at all.
 
@@ -229,8 +262,8 @@ where the finding has no sub-finding subject:
 | `condition` (the `if:` expression) | ISSUE-210, ISSUE-211, ISSUE-212 |
 | `ecosystem` (the dependabot ecosystem) | ISSUE-901, ISSUE-902 |
 | `{file, job}` (one finding per job) | ISSUE-207, ISSUE-208, ISSUE-213, ISSUE-214, ISSUE-215, ISSUE-303, ISSUE-305, ISSUE-308, ISSUE-309, ISSUE-419, ISSUE-420, ISSUE-704, ISSUE-712, ISSUE-801, ISSUE-802, ISSUE-803 |
-| `{file}` (one finding per workflow file) | ISSUE-418, ISSUE-422 |
-| `{}` (one finding per repository) | ISSUE-601, ISSUE-903, ISSUE-904, ISSUE-905 |
+| `{file}` (one finding per workflow file) | ISSUE-418, ISSUE-422, ISSUE-423 |
+| `{}` (one finding per repository) | ISSUE-601, ISSUE-903, ISSUE-904, ISSUE-905, ISSUE-1010 |
 
 Rewording any rule's prose no longer re-keys a registered finding.
 
@@ -284,8 +317,8 @@ The same job cannot produce two ISSUE-803 findings, so `{file, job}` is a
 complete identity; two `write-all` jobs in different workflows differ on
 `file`. `identity.Of` reports `SubjectFromMessage == false`, and rewording the
 rule's message does not move the fingerprint. Coarser variants exist for
-findings that are one per file (`{file}`: ISSUE-418, ISSUE-422) or one per
-repository (the `{}` singleton: ISSUE-601, ISSUE-903, ISSUE-904, ISSUE-905).
+findings that are one per file (`{file}`: ISSUE-418, ISSUE-422, ISSUE-423) or one per
+repository (the `{}` singleton: ISSUE-601, ISSUE-903, ISSUE-904, ISSUE-905, ISSUE-1010).
 
 Moving a rule from prose onto a structured payload changes its declaration and
 re-keys its findings once. Recipe version 2 did this for eleven finding blocks
@@ -300,23 +333,30 @@ forbidden-include-version (ISSUE-404) and required-actions (ISSUE-417) emit
 plus ISSUE-403 emit `includePath`. The remaining two of the eleven,
 ISSUE-501 and ISSUE-505, already had `branchName` as their subject before this
 version; they only dropped `job`, so they are not part of the nine. Every one
-of these keys is still what its code declares under v4.
+of these keys is still what its code declares under v5, except ISSUE-405,
+ISSUE-408 and ISSUE-417: recipe version 6 retires their `templatePath` /
+`componentPath` / `requiredAction` key in favor of the `{}` singleton (see the
+version table above).
 
-Four collapses were introduced along the way, each dropping one input from
-identity on purpose:
+Three collapses were introduced along the way, each dropping one input from
+identity on purpose (a fourth, the DNF group index of ISSUE-405 / ISSUE-408 /
+ISSUE-417, was retired at recipe version 6: those three codes are singletons
+now, one finding per rule evaluation, and `missingGroups` travels as data
+rather than shaping the identity):
 
-- The DNF group index (ISSUE-405 / ISSUE-408 / ISSUE-417), which shifts
-  whenever a user reorders `requiredGroups`.
 - The forbidden `ref` (ISSUE-404), since the same include drifting from one
   forbidden version to another is the same unresolved problem.
 - The ref (ISSUE-403 and the ISSUE-402 GitLab block): identity is now
   `code + file + includePath`. `inc.source` excludes the ref, so the same
   include source pinned at two different refs produced two fingerprints
   before this version and produces one now.
-- The overridden-job count (ISSUE-406 and ISSUE-409): identity is now
-  `code + templatePath` (or `componentPath`) alone. The prose message
-  embedded that count, so two includes matching the same required path with
-  different override counts now share one fingerprint.
+- The overridden-job count (ISSUE-406 and ISSUE-409): the prose message
+  embedded that count, and identity became `code + templatePath` (or
+  `componentPath`) alone, so two includes matching the same required path with
+  different override counts shared one fingerprint. Recipe version 5 reopened
+  this one on purpose: those two codes now also key on `overrideFingerprint`,
+  the digest of the override content, which separates one override from the
+  next without ever depending on the count in the prose.
 
 Each of these is a deliberate narrowing, not a bug: the consumer-facing
 consequence is that a single report can contain two issue entries that share
@@ -391,6 +431,16 @@ an edited file as new findings.
   deviating-settings list is data, not identity, so a project drifting from
   three deviations to one keeps the same finding rather than spawning a new
   one per combination.
+- ISSUE-507 (a project role outside its member quota) keys on the **role name**
+  (`role`: owner, maintainer, developer or total), never on the count or the
+  bounds: a quota edit or a membership change moves the data, not the
+  identity, so the platform issue survives both. This matches the v1
+  platform's `{role}` identity for the same control.
+- ISSUE-511 and ISSUE-512 (a job's runner not authorized, or decided at run
+  time) key on the file, the job and the **runner as written** (`runner`: its
+  labels, then `group=<group>`), so each matrix combination asking for a
+  different runner is its own finding. Why the runner is refused (a forbidden
+  label, a hosted runner, no authorized entry) is data, not identity.
 - **A declared field holding a non-string is skipped, not coerced**, and
   renders as an empty pair, the same as an absent key. A JSON round trip turns
   a numeric `tag: 7` into a float64, so this is reachable from real payload.
@@ -415,7 +465,7 @@ an edited file as new findings.
   `identity.RecipeVersion` when one changes.
 
 The selection lives in `finding/identity` (`Of`, `Fingerprint`, `Declared`,
-`DeclaredCodes`, `RecipeVersion`, and the deprecated `SubjectKeys`), a public
+`DeclaredCodes`, `RecipeVersion`), a public
 package, so a consumer outside this module derives the same identity Plumber
 does. `internal/engine/opa` reads it through `Finding.Identity()` and
 `StampFingerprints`, which stamps the hash once per run, immediately after

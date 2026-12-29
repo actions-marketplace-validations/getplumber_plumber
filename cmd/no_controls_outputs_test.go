@@ -52,8 +52,12 @@ func TestJSONReport_NoControlsDoesNotClaimControlsPassed(t *testing.T) {
 			conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
 			s := buildComplianceSummary(&provider.GitLabProvider{}, result, conf)
 			params := jsonOutputParams{filePath: path, provider: prov, noControls: conf.NoControls}
-			if err := writeJSONToFile(result, pc, s, params); err != nil {
-				t.Fatalf("write json: %v", err)
+			payload, err := buildAnalysisJSONReport(result, pc, s, params, nil, nil)
+			if err != nil {
+				t.Fatalf("build json: %v", err)
+			}
+			if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
 			}
 
 			raw, err := os.ReadFile(path)
@@ -110,8 +114,12 @@ func TestJSONReport_ControlsStillReportedByDefault(t *testing.T) {
 
 			conf := &configuration.Configuration{PlumberConfig: pc}
 			s := buildComplianceSummary(&provider.GitLabProvider{}, result, conf)
-			if err := writeJSONToFile(result, pc, s, jsonOutputParams{filePath: path, provider: prov}); err != nil {
-				t.Fatalf("write json: %v", err)
+			payload, err := buildAnalysisJSONReport(result, pc, s, jsonOutputParams{filePath: path, provider: prov}, nil, nil)
+			if err != nil {
+				t.Fatalf("build json: %v", err)
+			}
+			if err := os.WriteFile(path, payload, 0o600); err != nil {
+				t.Fatal(err)
 			}
 			raw, _ := os.ReadFile(path)
 			var out map[string]any
@@ -133,6 +141,39 @@ func TestJSONReport_ControlsStillReportedByDefault(t *testing.T) {
 				t.Fatal("a normal clean run must still report passed controls")
 			}
 		})
+	}
+}
+
+// TestJSONReport_NoControlsStillCarriesCapabilities pins that --no-controls
+// withholds the verdict, not the inventory: capabilities is what the
+// recognizer SAW the pipeline do, not a claim that it passed anything, so it
+// survives a run that evaluated no control (spec 4.4, 6).
+func TestJSONReport_NoControlsStillCarriesCapabilities(t *testing.T) {
+	pc := noControlsPC(t)
+	result := capabilitiesJSONFixture()
+	conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
+	caps := provider.CapabilitiesOf(result, conf)
+	if len(caps) != 1 {
+		t.Fatalf("fixture precondition: want exactly one recognized capability, got %+v", caps)
+	}
+
+	s := buildComplianceSummary(&provider.GitLabProvider{}, result, conf)
+	params := jsonOutputParams{provider: "gitlab", noControls: conf.NoControls, capabilities: caps}
+	payload, err := buildAnalysisJSONReport(result, pc, s, params, nil, nil)
+	if err != nil {
+		t.Fatalf("build json: %v", err)
+	}
+
+	var out map[string]any
+	if err := json.Unmarshal(payload, &out); err != nil {
+		t.Fatalf("parse json: %v", err)
+	}
+	if out["noControls"] != true {
+		t.Fatalf("precondition: noControls must be true, got %v", out["noControls"])
+	}
+	rawCaps, ok := out["capabilities"].([]any)
+	if !ok || len(rawCaps) != 1 {
+		t.Fatalf("capabilities must survive --no-controls (an inventory, not a verdict), got %v", out["capabilities"])
 	}
 }
 
@@ -287,9 +328,9 @@ func TestPBOM_NoControlsDoesNotAssertCompliance(t *testing.T) {
 			conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
 			var err error
 			if tc.cycloneDX {
-				err = tc.provider.WritePBOMCycloneDX(tc.result, conf, path, nil, false)
+				err = tc.provider.WritePBOMCycloneDX(tc.result, conf, path, nil, false, nil)
 			} else {
-				err = tc.provider.WritePBOM(tc.result, conf, path, nil, false)
+				err = tc.provider.WritePBOM(tc.result, conf, path, nil, false, nil)
 			}
 			if err != nil {
 				t.Fatalf("write pbom: %v", err)
@@ -405,7 +446,7 @@ func TestPBOM_ComplianceStillAssertedByDefault(t *testing.T) {
 	pc := noControlsPC(t)
 	path := filepath.Join(t.TempDir(), "pbom.json")
 	conf := &configuration.Configuration{PlumberConfig: pc}
-	if err := (&provider.GitLabProvider{}).WritePBOM(gitLabPBOMFixture(), conf, path, nil, false); err != nil {
+	if err := (&provider.GitLabProvider{}).WritePBOM(gitLabPBOMFixture(), conf, path, nil, false, nil); err != nil {
 		t.Fatalf("write pbom: %v", err)
 	}
 	raw, _ := os.ReadFile(path)
@@ -439,7 +480,7 @@ func TestPBOM_ComplianceStillAssertedByDefault(t *testing.T) {
 	// separate builder. Without this the GitHub half of the suppression
 	// test above could pass by emitting nothing at all.
 	ghPath := filepath.Join(t.TempDir(), "gh-pbom.json")
-	if err := (&provider.GitHubProvider{}).WritePBOM(gitHubPBOMFixture(), &configuration.Configuration{PlumberConfig: pc}, ghPath, nil, false); err != nil {
+	if err := (&provider.GitHubProvider{}).WritePBOM(gitHubPBOMFixture(), &configuration.Configuration{PlumberConfig: pc}, ghPath, nil, false, nil); err != nil {
 		t.Fatalf("write github pbom: %v", err)
 	}
 	ghRaw, _ := os.ReadFile(ghPath)
@@ -494,7 +535,7 @@ func TestPublishAndFinalize_NoControlsSkipsPublishing(t *testing.T) {
 	s := buildComplianceSummary(p, result, conf)
 	var err error
 	stderr := captureStderr(t, func() {
-		err = publishAndFinalize(p, &cobra.Command{}, result, conf, s)
+		err = publishAndFinalize(p, &cobra.Command{}, result, conf, s, nil)
 	})
 	if err != nil {
 		t.Fatalf("--no-controls run must not fail: %v", err)
@@ -533,7 +574,7 @@ func TestPublishAndFinalize_NoControlsSkipsPublishing(t *testing.T) {
 	p2 := &recordingProvider{GitLabProvider: &provider.GitLabProvider{}}
 	conf2 := &configuration.Configuration{PlumberConfig: pc}
 	s2 := buildComplianceSummary(p2, result, conf2)
-	_ = publishAndFinalize(p2, &cobra.Command{}, result, conf2, s2)
+	_ = publishAndFinalize(p2, &cobra.Command{}, result, conf2, s2, nil)
 	if !p2.postCalled {
 		t.Fatal("without --no-controls the post-analysis actions must still run")
 	}
@@ -613,7 +654,7 @@ func TestCSVAndOCSF_NoControlsDoNotClaimControlsPassed(t *testing.T) {
 	t.Run("csv", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "out.csv")
 		conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
-		if err := writeCSVToFile(p, result, conf, path); err != nil {
+		if err := writeCSVToFile(p, result, conf, path, nil); err != nil {
 			t.Fatalf("write csv: %v", err)
 		}
 		raw, err := os.ReadFile(path)
@@ -637,7 +678,7 @@ func TestCSVAndOCSF_NoControlsDoNotClaimControlsPassed(t *testing.T) {
 	t.Run("ocsf", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "out.ocsf.json")
 		conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
-		if err := writeOCSFToFile(p, result, conf, path); err != nil {
+		if err := writeOCSFToFile(p, result, conf, path, nil); err != nil {
 			t.Fatalf("write ocsf: %v", err)
 		}
 		raw, err := os.ReadFile(path)
@@ -686,7 +727,7 @@ func TestPublishAndFinalize_NoControlsStillFailsOnDegradedData(t *testing.T) {
 		DegradedReasons:        []string{"merged CI configuration could not be fetched"},
 	}
 
-	err := publishAndFinalize(p, &cobra.Command{}, degraded, conf, buildComplianceSummary(p, degraded, conf))
+	err := publishAndFinalize(p, &cobra.Command{}, degraded, conf, buildComplianceSummary(p, degraded, conf), nil)
 	var incomplete *IncompleteDataError
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("--no-controls must not suppress the degraded-collection failure, got %v", err)
@@ -694,7 +735,7 @@ func TestPublishAndFinalize_NoControlsStillFailsOnDegradedData(t *testing.T) {
 
 	// Mirror: an intact collection exits 0.
 	intact := &control.AnalysisResult{CiValid: true, ProjectPath: "group/project"}
-	if err := publishAndFinalize(p, &cobra.Command{}, intact, conf, buildComplianceSummary(p, intact, conf)); err != nil {
+	if err := publishAndFinalize(p, &cobra.Command{}, intact, conf, buildComplianceSummary(p, intact, conf), nil); err != nil {
 		t.Fatalf("--no-controls on an intact collection must exit 0, got %v", err)
 	}
 }
@@ -724,7 +765,7 @@ func TestSecurityReports_NotWrittenUnderNoControls(t *testing.T) {
 	p := &provider.GitLabProvider{}
 	conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
 
-	if err := writeOutputsWithProvider(p, result, conf, buildComplianceSummary(p, result, conf)); err != nil {
+	if err := writeOutputsWithProvider(p, result, conf, buildComplianceSummary(p, result, conf), nil, nil); err != nil {
 		t.Fatalf("write outputs: %v", err)
 	}
 	for _, f := range []string{sarifFile, glsastFile} {
@@ -742,7 +783,7 @@ func TestSecurityReports_NotWrittenUnderNoControls(t *testing.T) {
 
 	// Mirror: without the flag both are written as usual.
 	conf2 := &configuration.Configuration{PlumberConfig: pc}
-	if err := writeOutputsWithProvider(p, result, conf2, buildComplianceSummary(p, result, conf2)); err != nil {
+	if err := writeOutputsWithProvider(p, result, conf2, buildComplianceSummary(p, result, conf2), nil, nil); err != nil {
 		t.Fatalf("write outputs: %v", err)
 	}
 	for _, f := range []string{sarifFile, glsastFile} {
@@ -846,7 +887,7 @@ func TestPublishAndFinalize_NoControlsFailsOnInvalidCIConfig(t *testing.T) {
 		CiErrors:    []string{"jobs config should contain at least one visible job"},
 	}
 
-	err := publishAndFinalize(p, &cobra.Command{}, invalid, conf, buildComplianceSummary(p, invalid, conf))
+	err := publishAndFinalize(p, &cobra.Command{}, invalid, conf, buildComplianceSummary(p, invalid, conf), nil)
 	var incomplete *IncompleteDataError
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("--no-controls must not exit 0 on an unusable CI config, got %v", err)
@@ -904,7 +945,7 @@ func TestPublishAndFinalize_NoControlsAndMissingCIConfig(t *testing.T) {
 		p := &recordingProvider{GitLabProvider: &provider.GitLabProvider{}}
 		conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
 		result := missing()
-		err := publishAndFinalize(p, &cobra.Command{}, result, conf, buildComplianceSummary(p, result, conf))
+		err := publishAndFinalize(p, &cobra.Command{}, result, conf, buildComplianceSummary(p, result, conf), nil)
 		var incomplete *IncompleteDataError
 		if !errors.As(err, &incomplete) {
 			t.Fatalf("a GitLab project with no CI config has no pipeline to inventory; want IncompleteDataError, got %v", err)
@@ -915,7 +956,7 @@ func TestPublishAndFinalize_NoControlsAndMissingCIConfig(t *testing.T) {
 		p := &provider.GitHubProvider{}
 		conf := &configuration.Configuration{PlumberConfig: pc, NoControls: true}
 		result := missing()
-		if err := publishAndFinalize(p, nil, result, conf, buildComplianceSummary(p, result, conf)); err != nil {
+		if err := publishAndFinalize(p, nil, result, conf, buildComplianceSummary(p, result, conf), nil); err != nil {
 			t.Fatalf("a CI-less GitHub repo must keep passing (fleet scans), got %v", err)
 		}
 	})
@@ -943,7 +984,7 @@ func TestPublishAndFinalize_NoControlsFailsOnInvalidCIWithoutErrors(t *testing.T
 		ProjectPath: "group/project",
 	}
 
-	err := publishAndFinalize(p, &cobra.Command{}, invalid, conf, buildComplianceSummary(p, invalid, conf))
+	err := publishAndFinalize(p, &cobra.Command{}, invalid, conf, buildComplianceSummary(p, invalid, conf), nil)
 	var incomplete *IncompleteDataError
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("an invalid CI config with no error strings must still fail, got %v", err)

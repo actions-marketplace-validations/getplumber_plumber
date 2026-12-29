@@ -47,7 +47,25 @@ type ocsfComplianceFinding struct {
 	Compliance  ocsfCompliance   `json:"compliance"`
 	FindingInfo ocsfFindingInfo  `json:"finding_info"`
 	Remediation *ocsfRemediation `json:"remediation,omitempty"`
+	Resources   []ocsfResource   `json:"resources,omitempty"`
 	Unmapped    map[string]any   `json:"unmapped,omitempty"`
+	// Policies names the platform policies this control was evaluated under
+	// (spec s5). Emitted only in platform mode, where a record has no meaning
+	// without it: the same control can be evaluated by several policies, each
+	// under its own configuration. Absent from every standalone record.
+	Policies []string `json:"policies,omitempty"`
+}
+
+// ocsfResource is an OCSF Resource Details object naming the analyzed code
+// this finding came from (#443): the repository (uid) at a specific commit
+// (version), on a branch or tag (labels). Emitted only when the commit or
+// repo URI resolved.
+type ocsfResource struct {
+	Type    string   `json:"type,omitempty"`
+	Name    string   `json:"name,omitempty"`
+	UID     string   `json:"uid,omitempty"`
+	Version string   `json:"version,omitempty"`
+	Labels  []string `json:"labels,omitempty"`
 }
 
 type ocsfMetadata struct {
@@ -138,9 +156,17 @@ func ocsfProductVersion() string {
 // stamps), so an empty findings list is never silently a pass: a control that
 // could not be verified is Warning, an intentionally skipped one is Other. now
 // and correlationUID are injected so tests are deterministic.
-func buildOCSF(entries []control.ControlEntry, result *control.AnalysisResult, providerName string, now int64, correlationUID string) []ocsfComplianceFinding {
+// policiesByControl is nil outside platform mode; in it, it maps a control
+// name to the policies that had it evaluated, and every record carries its
+// own entry.
+func buildOCSF(entries []control.ControlEntry, result *control.AnalysisResult, providerName string, now int64, correlationUID string, policiesByControl map[string][]string) []ocsfComplianceFinding {
 	byControl := control.FindingsByControl(result.Findings)
 	product := ocsfProduct{Name: "Plumber", VendorName: "getplumber", Version: ocsfProductVersion(), URL: "https://getplumber.io"}
+
+	// The analyzed code, as one OCSF resource shared by every finding (#443):
+	// the repository at the resolved commit. Built once, omitted entirely
+	// when nothing resolved.
+	resources := analyzedCommitResources(result)
 
 	events := make([]ocsfComplianceFinding, 0, len(entries))
 	for _, e := range entries {
@@ -190,16 +216,37 @@ func buildOCSF(entries []control.ControlEntry, result *control.AnalysisResult, p
 			ev.Remediation = &ocsfRemediation{Desc: ocsfRemediationText(codes)}
 			ev.Unmapped = ocsfFailUnmapped(findings)
 		}
+		ev.Resources = resources
+		ev.Policies = policiesByControl[e.ControlName]
 
 		events = append(events, ev)
 	}
 	return events
 }
 
+// analyzedCommitResources returns the OCSF resource describing the analyzed
+// repository and commit, or nil when neither a commit nor a repo URI
+// resolved (#443).
+func analyzedCommitResources(result *control.AnalysisResult) []ocsfResource {
+	if result == nil || (result.ArtifactCommitSHA == "" && result.ArtifactRepoURI == "") {
+		return nil
+	}
+	r := ocsfResource{
+		Type:    "code_repository",
+		Name:    result.ProjectPath,
+		UID:     result.ArtifactRepoURI,
+		Version: result.ArtifactCommitSHA,
+	}
+	if result.ArtifactRef != "" {
+		r.Labels = []string{result.ArtifactRef}
+	}
+	return []ocsfResource{r}
+}
+
 func ocsfControlMessage(displayName, status string, n int) string {
 	switch status {
 	case control.StatusFailed:
-		return fmt.Sprintf("Control %q failed: %d issue(s).", displayName, n)
+		return fmt.Sprintf("Control %q failed: %d finding(s).", displayName, n)
 	case control.StatusPassed:
 		return fmt.Sprintf("Control %q passed.", displayName)
 	case control.StatusError:
@@ -277,11 +324,27 @@ func ocsfRemediationText(codes []control.ErrorCode) string {
 	return strings.Join(parts, " ")
 }
 
+// ocsfFindingSeverity is the severity OCSF reports for one finding: the
+// registry's, or, under scoring-v4, the contextual one. Same per-finding
+// gate as SARIF, the GitLab SAST report and the CSV: Data["baseSeverity"]
+// is written only by AnnotateFindingsV4, and with it f.Severity holds the
+// contextual value. ok is false for a code the registry does not know and
+// no contextual value, which contributes nothing, as before.
+func ocsfFindingSeverity(f opaengine.Finding) (sev control.IssueSeverity, ok bool) {
+	if _, annotated := f.Data["baseSeverity"]; annotated {
+		return control.IssueSeverity(f.Severity), true
+	}
+	if info := control.LookupCode(control.ErrorCode(f.Code)); info != nil {
+		return info.Severity, true
+	}
+	return "", false
+}
+
 func ocsfMaxSeverityID(findings []opaengine.Finding) int {
 	maxID := 1
 	for _, f := range findings {
-		if info := control.LookupCode(control.ErrorCode(f.Code)); info != nil {
-			if id := ocsfSeverityID(info.Severity); id > maxID {
+		if sev, ok := ocsfFindingSeverity(f); ok {
+			if id := ocsfSeverityID(sev); id > maxID {
 				maxID = id
 			}
 		}
@@ -289,9 +352,32 @@ func ocsfMaxSeverityID(findings []opaengine.Finding) int {
 	return maxID
 }
 
+// ocsfSeverityCounts tallies the findings by the severity OCSF reports for
+// each (ocsfFindingSeverity). Without any v4 annotation this is exactly
+// control.SeverityCountsFromIssueCodes over their codes.
+func ocsfSeverityCounts(findings []opaengine.Finding) control.SeverityCounts {
+	var c control.SeverityCounts
+	for _, f := range findings {
+		sev, ok := ocsfFindingSeverity(f)
+		if !ok {
+			sev = control.SeverityForCode(control.ErrorCode(f.Code))
+		}
+		switch sev {
+		case control.SeverityCritical:
+			c.Critical++
+		case control.SeverityHigh:
+			c.High++
+		case control.SeverityLow:
+			c.Low++
+		default:
+			c.Medium++
+		}
+	}
+	return c
+}
+
 func ocsfFailUnmapped(findings []opaengine.Finding) map[string]any {
 	records := make([]map[string]any, 0, len(findings))
-	codes := make([]control.ErrorCode, 0, len(findings))
 	for _, f := range findings {
 		rec := map[string]any{
 			"issue_code": f.Code,
@@ -299,6 +385,12 @@ func ocsfFailUnmapped(findings []opaengine.Finding) map[string]any {
 		}
 		if f.Fingerprint != "" {
 			rec["fingerprint"] = f.Fingerprint
+		}
+		if f.Dismissed {
+			// #447: same presence-is-the-claim convention as the platform
+			// push's own dismissed field (cmd/platform_push.go) - omitted
+			// entirely rather than sent as false for every ordinary finding.
+			rec["dismissed"] = true
 		}
 		if f.File != "" {
 			rec["file"] = reportFilePath(f.File)
@@ -316,11 +408,10 @@ func ocsfFailUnmapped(findings []opaengine.Finding) map[string]any {
 			rec["src_url"] = f.URL
 		}
 		records = append(records, rec)
-		codes = append(codes, control.ErrorCode(f.Code))
 	}
 	return map[string]any{
 		"plumber_findings":        records,
-		"plumber_severity_counts": control.SeverityCountsFromIssueCodes(codes),
+		"plumber_severity_counts": ocsfSeverityCounts(findings),
 	}
 }
 
@@ -351,9 +442,12 @@ func ocsfScanUID(result *control.AnalysisResult, now int64) string {
 // evaluation status onto an OCSF Compliance Finding, and writes the JSON array
 // to filePath. Provider-agnostic: every control is listed with an explicit
 // status, so the file is never empty and absence never reads as a pass.
-func writeOCSFToFile(p provider.Provider, result *control.AnalysisResult, conf *configuration.Configuration, filePath string) error {
-	entries := providerControlEntries(p, conf)
+// runs is non-empty in platform mode: the records are then the resolved
+// policies' controls over the policy runs' findings, each naming its policies
+// (spec s5). Outside it, nothing changes.
+func writeOCSFToFile(p provider.Provider, result *control.AnalysisResult, conf *configuration.Configuration, filePath string, runs []policyRun) error {
+	entries, policiesByControl := outputControlEntries(p, conf, runs)
 	now := time.Now().UTC().UnixMilli()
-	events := buildOCSF(entries, result, p.Name(), now, ocsfScanUID(result, now))
+	events := buildOCSF(entries, result, p.Name(), now, ocsfScanUID(result, now), policiesByControl)
 	return writeOCSFEvents(events, filePath)
 }

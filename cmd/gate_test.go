@@ -483,6 +483,98 @@ func TestBuildComplianceSummary_CiWiring(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// buildComplianceSummary, row 45: withhold the score when nothing was
+// evaluated, even when the provider's own control count is not zero.
+// ---------------------------------------------------------------------------
+
+// TestBuildComplianceSummary_Row45GitHubWithholdsScoreOnAllNotEvaluable pins
+// the gap GitLab's own compliance count does not have: GitHub's
+// ComputeCompliance counts every non-skipped entry regardless of whether it
+// was actually evaluated, so a control that is enabled but config_required
+// still inflates the control count while contributing nothing real. Before
+// this fix that read as a clean 100/A; now the score is withheld, and the
+// gate outcome is unchanged (it already passed on the old fake 100).
+func TestBuildComplianceSummary_Row45GitHubWithholdsScoreOnAllNotEvaluable(t *testing.T) {
+	newGateFlagsCmd(t)
+	gh := &provider.GitHubProvider{}
+	enabled := true
+	conf := configuration.NewDefaultConfiguration()
+	conf.PlumberConfig = &configuration.PlumberConfig{
+		GitHub: &configuration.ProviderConfig{
+			Controls: configuration.ControlsConfig{
+				ActionsMustBePinnedByCommitSha: &configuration.ActionsPinnedByShaControlConfig{Enabled: &enabled},
+			},
+		},
+	}
+	result := &control.AnalysisResult{
+		CiValid: true,
+		NotEvaluable: map[string]string{
+			"actionsMustBePinnedByCommitSha": control.ReasonConfigRequired,
+		},
+	}
+
+	s := buildComplianceSummary(gh, result, conf)
+	if s.controlCount == 0 {
+		t.Fatalf("GitHub's compliance count does not exclude not_evaluable controls, so it must stay nonzero here (got 0), or this test no longer exercises the gap")
+	}
+	if s.score != nil {
+		t.Fatalf("nothing was actually evaluated, the score must be withheld, got %+v", s.score)
+	}
+	if err := s.gateErr(); err != nil {
+		t.Fatalf("the exit code must stay unchanged: this shape passed the gate before (fake 100/A), it must still pass now, got %v", err)
+	}
+
+	// Review finding c20a70b26b847830 (row 45): the gateLine() branch that
+	// handles a nonzero controlCount alongside a nil score had no assertion
+	// pinning its exact text, even though this test already builds that
+	// summary shape.
+	const wantGateLine = "no control was evaluated, nothing to score"
+	if got := s.gateLine(); got != wantGateLine {
+		t.Fatalf("gateLine() = %q, want %q", got, wantGateLine)
+	}
+
+	// The report closes on the withheld Score block, whose status line
+	// says the same thing: no control was evaluated.
+	oPrint := printOutput
+	defer func() { printOutput = oPrint }()
+	printOutput = true
+	out := captureStdoutAll(t, func() {
+		if err := outputTextWithProvider(gh, result, conf, s, nil, nil); err != nil {
+			t.Fatalf("render: %v", err)
+		}
+	})
+	if !strings.Contains(out, "Status: NOTHING CHECKED (no control was evaluated)") {
+		t.Fatalf("the status line must say no control was evaluated, got:\n%s", out)
+	}
+}
+
+// TestBuildComplianceSummary_Row45GitLabWithholdsScoreOnAllNotEvaluable is
+// the GitLab counterpart: GitLab's own ComputeCompliance already excludes
+// not_evaluable controls from controlCount, so this shape fails via the
+// existing zero-control gate (unchanged), and the score itself must also be
+// nil rather than the old perfect 100/A.
+func TestBuildComplianceSummary_Row45GitLabWithholdsScoreOnAllNotEvaluable(t *testing.T) {
+	newGateFlagsCmd(t)
+	gl := &provider.GitLabProvider{}
+	conf := confWithDebugTrace()
+	result := &control.AnalysisResult{
+		CiValid: true,
+		NotEvaluable: map[string]string{
+			"pipelineMustNotEnableDebugTrace": control.ReasonConfigRequired,
+		},
+	}
+
+	s := buildComplianceSummary(gl, result, conf)
+	if s.score != nil {
+		t.Fatalf("nothing was actually evaluated, the score must be withheld, got %+v", s.score)
+	}
+	var gateErr *ScoreGateError
+	if !errors.As(s.gateErr(), &gateErr) || !gateErr.NoControls {
+		t.Fatalf("GitLab's compliance count already excludes not_evaluable, so this must still fail via ScoreGateError{NoControls}, got %v", s.gateErr())
+	}
+}
+
+// ---------------------------------------------------------------------------
 // buildAnalysisJSONReport — the machine contract action.yml and the job
 // summary parse: conditional minPoints/minScore/threshold keys + passed
 // ---------------------------------------------------------------------------
@@ -494,7 +586,7 @@ func TestBuildAnalysisJSONReport_GateContract(t *testing.T) {
 
 	decode := func(t *testing.T, s complianceSummary) map[string]any {
 		t.Helper()
-		payload, err := buildAnalysisJSONReport(result, pc, s, params)
+		payload, err := buildAnalysisJSONReport(result, pc, s, params, nil, nil)
 		if err != nil {
 			t.Fatalf("buildAnalysisJSONReport: %v", err)
 		}
@@ -547,6 +639,23 @@ func TestBuildAnalysisJSONReport_GateContract(t *testing.T) {
 		}
 		assertAbsent(t, m, "minPoints", "minScore", "compliance")
 	})
+
+	// plumberScore is the whole PlumberScoreResult: a v4 score's profileId
+	// must come through the report exactly as the score carries it, which
+	// is also what scoreProfileV4 reads to decide whether to annotate
+	// findings.
+	t.Run("v4 profile id serializes under plumberScore", func(t *testing.T) {
+		score := scoreWithPoints(100)
+		score.ProfileID = control.PlumberScoreProfileIDV4
+		m := decode(t, complianceSummary{minPoints: 100, score: score, scoreMode: true, controlCount: 1})
+		plumberScore, ok := m["plumberScore"].(map[string]any)
+		if !ok {
+			t.Fatalf("plumberScore = %v, want an object", m["plumberScore"])
+		}
+		if plumberScore["profileId"] != control.PlumberScoreProfileIDV4 {
+			t.Fatalf("profileId = %v, want %q", plumberScore["profileId"], control.PlumberScoreProfileIDV4)
+		}
+	})
 }
 
 // rawPointsUnclamped exists ONLY to be read out of the pushed report (the
@@ -559,7 +668,7 @@ func TestBuildAnalysisJSONReport_EmitsRawPointsUnclamped(t *testing.T) {
 	score := &control.PlumberScoreResult{RawPoints: 0, RawPointsUnclamped: -37.5, Score: "E"}
 	s := complianceSummary{minPoints: 100, score: score, scoreMode: true, controlCount: 1}
 
-	payload, err := buildAnalysisJSONReport(&control.AnalysisResult{CiValid: true}, confWithDebugTrace().PlumberConfig, s, jsonOutputParams{provider: "gitlab"})
+	payload, err := buildAnalysisJSONReport(&control.AnalysisResult{CiValid: true}, confWithDebugTrace().PlumberConfig, s, jsonOutputParams{provider: "gitlab"}, nil, nil)
 	if err != nil {
 		t.Fatalf("buildAnalysisJSONReport: %v", err)
 	}
@@ -640,4 +749,216 @@ func TestFinalizeRun_OrderingPriority(t *testing.T) {
 			t.Fatalf("finalizeRun = %v, want nil", err)
 		}
 	})
+}
+
+// TestFinalizeRun_Row62_BlockingGateOutranksFailWarnings pins row 62: a
+// blocking platform verdict IS this run's verdict, so it outranks the
+// --fail-warnings exit. Only the gate outranks it; a *PlatformTokenError
+// stays last, below --fail-warnings, so a broken id-token grant can still
+// never mask a security finding the scan just made.
+func TestFinalizeRun_Row62_BlockingGateOutranksFailWarnings(t *testing.T) {
+	passingGate := complianceSummary{minPoints: 100, score: scoreWithPoints(100), controlCount: 1}
+	origFail := failWarnings
+	failWarnings = true
+	defer func() { failWarnings = origFail }()
+	result := &control.AnalysisResult{Warnings: []string{"could not verify something"}}
+
+	t.Run("a blocking gate error wins over --fail-warnings", func(t *testing.T) {
+		gateErr := &PlatformGateError{Reason: "blocked", Policies: nil}
+		var want *PlatformGateError
+		if err := finalizeRun(result, passingGate, gateErr); !errors.As(err, &want) {
+			t.Fatalf("finalizeRun = %v (%T), want *PlatformGateError", err, err)
+		}
+	})
+
+	t.Run("a platform token failure still loses to --fail-warnings", func(t *testing.T) {
+		tokenErr := &PlatformTokenError{Reason: "no CI OIDC id-token available"}
+		var want *DegradedError
+		if err := finalizeRun(result, passingGate, tokenErr); !errors.As(err, &want) {
+			t.Fatalf("finalizeRun = %v (%T), want *DegradedError", err, err)
+		}
+	})
+
+	t.Run("no platform error: --fail-warnings still wins", func(t *testing.T) {
+		var want *DegradedError
+		if err := finalizeRun(result, passingGate, nil); !errors.As(err, &want) {
+			t.Fatalf("finalizeRun = %v (%T), want *DegradedError", err, err)
+		}
+	})
+}
+
+// Spec s4: in platform mode the local score gate is inert, whatever the flags
+// say; the exit code is the platform's verdict (finalizeRun below).
+func TestGate_PlatformModeIgnoresLocalScoreGates(t *testing.T) {
+	s := complianceSummary{minPoints: 100, minPointsSet: true, minScore: "A", score: scoreWithPoints(0), controlCount: 1, platformMode: true}
+	if err := s.gateErr(); err != nil {
+		t.Fatalf("platform mode must not gate locally, got %v", err)
+	}
+	if !s.passed() {
+		t.Fatal("passed() must follow gateErr()")
+	}
+	if got := s.gateLine(); got != "enforcement comes from the platform's policies" {
+		t.Fatalf("gateLine: %q", got)
+	}
+}
+
+// Spec s4: the degraded exit 3 does not apply in platform mode; the platform's
+// gate decides. A blocking platform gate outranks --fail-warnings (row 62).
+func TestFinalizeRun_PlatformModeOrdering(t *testing.T) {
+	gateErr := &PlatformGateError{Reason: "blocked", Policies: nil}
+	s := complianceSummary{platformMode: true, score: scoreWithPoints(0), controlCount: 1, minPoints: 100, minPointsSet: true}
+	degraded := &control.AnalysisResult{DataCollectionDegraded: true, DegradedReasons: []string{"x"}}
+
+	if err := finalizeRun(degraded, s, nil); err != nil {
+		t.Fatalf("degraded in platform mode must not exit 3, got %v", err)
+	}
+	if err := finalizeRun(degraded, s, gateErr); !errors.Is(err, gateErr) {
+		t.Fatalf("the platform gate error must be returned, got %v", err)
+	}
+	origFail := failWarnings
+	failWarnings = true
+	defer func() { failWarnings = origFail }()
+	warned := &control.AnalysisResult{Warnings: []string{"could not verify"}}
+	var gotGateErr *PlatformGateError
+	if err := finalizeRun(warned, s, gateErr); !errors.As(err, &gotGateErr) {
+		t.Fatalf("the blocking platform gate outranks --fail-warnings, got %v", err)
+	}
+}
+
+// Spec s5: in platform mode the JSON report carries one entry per policy and
+// the platform's global score at the top level; never a local-config score.
+// The local gate keys are gone with the local gate they describe, and every
+// finding object inside a policy entry is the one the report already froze
+// (#467: the platform hashes it into a finding's identity), so the policy
+// dimension lives on the entry, never on a finding.
+func TestBuildAnalysisJSONReport_PlatformMode_PerPolicy(t *testing.T) {
+	a := policyWithTree("A", "pipelineMustNotEnableDebugTrace", debugTraceControlConfig)
+	conf := confWithPolicies(t, a)
+	runs := evaluatePlatformPolicies(testProvider(t), conf, debugTraceResult())
+	// A control THIS run could not evaluate. In platform mode the top-level
+	// notEvaluable key is deleted (it is keyed on the local catalog), so the
+	// entry is the only place the mark can reach a machine consumer: without
+	// it a control nobody could check reads as clean.
+	runs[0].Result.MarkNotEvaluable("pipelineMustNotOverrideJobVariables", "raw_config_unavailable")
+	s := complianceSummary{platformMode: true, scoreMode: true}
+	params := jsonOutputParams{provider: "gitlab"}
+
+	decode := func(t *testing.T, v *platformVerdict) map[string]any {
+		t.Helper()
+		payload, err := buildAnalysisJSONReport(debugTraceResult(), conf.PlumberConfig, s, params, runs, v)
+		if err != nil {
+			t.Fatalf("buildAnalysisJSONReport: %v", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(payload, &m); err != nil {
+			t.Fatalf("report is not valid JSON: %v", err)
+		}
+		return m
+	}
+
+	report := decode(t, &platformVerdict{GlobalScore: &platformScore{Letter: "C", Points: 66}})
+	pols, ok := report["policies"].([]any)
+	if !ok || len(pols) != 1 {
+		t.Fatalf("policies: %#v", report["policies"])
+	}
+	entry, _ := pols[0].(map[string]any)
+	if entry["name"] != "A" || entry["id"] != "policy-A" || entry["enforcement"] != "report" || entry["applied"] != true {
+		t.Fatalf("policy entry: %#v", entry)
+	}
+	if _, present := entry["min_points"]; !present {
+		t.Errorf("min_points must be present (null when the policy sets none): %#v", entry)
+	}
+	score, ok := entry["score"].(map[string]any)
+	if !ok || score["letter"] == "" || score["final_points"] == nil {
+		t.Fatalf("policy score: %#v", entry["score"])
+	}
+	findings, ok := entry["findings"].([]any)
+	if !ok || len(findings) != 1 {
+		t.Fatalf("the policy's own findings must be listed: %#v", entry["findings"])
+	}
+	f, _ := findings[0].(map[string]any)
+	if f["code"] != "ISSUE-203" {
+		t.Fatalf("finding: %#v", f)
+	}
+	// #467 froze the finding object: the policy dimension is carried by the
+	// array entry, so no finding may gain a key naming its policy.
+	for _, k := range []string{"policy", "policies", "policyId", "policy_id"} {
+		if _, present := f[k]; present {
+			t.Errorf("finding object gained the key %q: the pushed bytes are frozen", k)
+		}
+	}
+	marks, ok := entry["notEvaluable"].(map[string]any)
+	if !ok || marks["pipelineMustNotOverrideJobVariables"] != "raw_config_unavailable" {
+		t.Fatalf("an applied entry carries its own run's not-evaluable marks: %#v", entry["notEvaluable"])
+	}
+	if _, present := report["notEvaluable"]; present {
+		t.Errorf("the top-level notEvaluable key is the local catalog's and stays absent, got %v", report["notEvaluable"])
+	}
+	global, ok := report["plumberScore"].(map[string]any)
+	if !ok || global["letter"] != "C" || global["points"] != 66.0 {
+		t.Fatalf("plumberScore must be the platform's global score, got %#v", report["plumberScore"])
+	}
+	if report["passed"] != true {
+		t.Errorf("passed = %v, want true: the platform's gate did not block", report["passed"])
+	}
+	for _, k := range []string{"minPoints", "minScore", "threshold"} {
+		if v, present := report[k]; present {
+			t.Errorf("local gate key %q must be absent in platform mode, got %v", k, v)
+		}
+	}
+
+	report2 := decode(t, &platformVerdict{Unavailable: "gate unavailable, letting through"})
+	if _, present := report2["plumberScore"]; present {
+		t.Fatal("no global score from the platform: plumberScore must be omitted, never a local figure")
+	}
+	if report2["passed"] != true {
+		t.Errorf("passed = %v, want true: an unavailable gate lets through", report2["passed"])
+	}
+
+	blocked := decode(t, &platformVerdict{Gate: &platformGate{Evaluated: true, Blocking: true}})
+	if blocked["passed"] != false {
+		t.Errorf("passed = %v, want false: the platform's gate blocked", blocked["passed"])
+	}
+}
+
+// TestBuildAnalysisJSONReport_Row45PerPolicyOmitsScoreWhenNothingEvaluated
+// pins platform decision row 45 at the report layer: a policy whose only
+// declared control is config_required is Applied over a real config, but
+// nothing in it was actually evaluated, so its entry must have no "score"
+// key at all, distinct from an un-applied policy, which keeps the key
+// present with a null value (TestBuildAnalysisJSONReport_PlatformMode_PerPolicy
+// covers that shape and must keep passing unchanged).
+func TestBuildAnalysisJSONReport_Row45PerPolicyOmitsScoreWhenNothingEvaluated(t *testing.T) {
+	unconfigured := policyWithTree("Unconfigured", "pipelineMustNotEnableDebugTrace", `{"enabled":true}`)
+	conf := confWithPolicies(t, unconfigured)
+	runs := evaluatePlatformPolicies(testProvider(t), conf, debugTraceResult())
+	if runs[0].Score != nil {
+		t.Fatalf("test setup: expected the run's score already withheld, got %+v", runs[0].Score)
+	}
+	s := complianceSummary{platformMode: true, scoreMode: true}
+	params := jsonOutputParams{provider: "gitlab"}
+
+	payload, err := buildAnalysisJSONReport(debugTraceResult(), conf.PlumberConfig, s, params, runs, nil)
+	if err != nil {
+		t.Fatalf("buildAnalysisJSONReport: %v", err)
+	}
+	var report map[string]any
+	if err := json.Unmarshal(payload, &report); err != nil {
+		t.Fatalf("report is not valid JSON: %v", err)
+	}
+	pols, ok := report["policies"].([]any)
+	if !ok || len(pols) != 1 {
+		t.Fatalf("policies: %#v", report["policies"])
+	}
+	entry, _ := pols[0].(map[string]any)
+	if entry["applied"] != true {
+		t.Fatalf("the policy is applied over its own real (if unconfigured) config: %#v", entry)
+	}
+	if _, present := entry["score"]; present {
+		t.Errorf("a policy that evaluated nothing must have no score key at all, got %#v", entry["score"])
+	}
+	marks, ok := entry["notEvaluable"].(map[string]any)
+	if !ok || marks["pipelineMustNotEnableDebugTrace"] != control.ReasonConfigRequired {
+		t.Errorf("the control's own config_required mark must still be reported, got %#v", entry["notEvaluable"])
+	}
 }

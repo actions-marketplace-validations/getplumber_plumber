@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,9 +16,11 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/lipgloss/table"
+	"github.com/getplumber/plumber/capability"
 	"github.com/getplumber/plumber/configuration"
 	"github.com/getplumber/plumber/control"
 	defaultconfig "github.com/getplumber/plumber/defaultConfig"
+	"github.com/getplumber/plumber/gitlab"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
 	plumberprovider "github.com/getplumber/plumber/provider"
 	"github.com/getplumber/plumber/utils"
@@ -55,6 +58,7 @@ var (
 	pbomCycloneDXFile string
 	sarifFile         string
 	glsastFile        string
+	junitFile         string
 	csvFile           string
 	ocsfFile          string
 	mrComment         bool
@@ -64,6 +68,10 @@ var (
 	pushScore         bool
 	scoreEndpoint     string
 	platformURL       string
+	// platformAllowHTTP opts in to a plain-http --platform endpoint whose
+	// host is not loopback (row 46). Without it such an endpoint is refused
+	// before any credential is sent; https and loopback http are unaffected.
+	platformAllowHTTP bool
 	controlsFilter    string
 	skipControls      string
 	// noControls (--no-controls) turns off control evaluation for the run.
@@ -77,7 +85,16 @@ var (
 	// surface is a property of the whole flag set, not of this flag.
 	noControls   bool
 	ciConfigPath string
+	// scoreProfile selects the scoring formula: "v4" (attack paths,
+	// contextual severity, explanations; the default) or "v3" (the previous
+	// per-code severities). Case-insensitive, trimmed; validated by
+	// validateScoreProfile.
+	scoreProfile string
 )
+
+// defaultScoreProfile is the --score-profile default: the contextual
+// score (v4) in every mode; v3 selects the previous formula.
+const defaultScoreProfile = "v4"
 
 const (
 	errConfigFileNotFound = "configuration file not found: %w. Create one with `plumber config generate` or `plumber config init`"
@@ -88,25 +105,44 @@ const (
 )
 
 var analyzeCmd = &cobra.Command{
-	Use:          "analyze",
-	Short:        "Analyze CI/CD configuration (GitLab via API, or local GitHub Actions when origin is GitHub)",
+	Use:          "analyze [TARGET]",
+	Short:        "Analyze the CI/CD configuration of a GitHub or GitLab repository",
 	SilenceUsage: true, // Don't print usage on errors (e.g., threshold failures)
-	Long: `Analyze CI/CD configuration for security issues.
+	// One optional positional: the repository to scan. Before it existed, extra
+	// arguments were silently dropped and `plumber analyze <url>` scanned the
+	// current directory's remote instead.
+	Args: cobra.MaximumNArgs(1),
+	Long: `Analyze the CI/CD configuration and report its security findings.
 
-GitLab path (when the git remote is GitLab, or when you pass --gitlab-url and --project):
+Without TARGET, the repository is the git remote of the current directory.
+With TARGET, it is that repository, fetched through the provider API:
+  github.com/owner/repo, https://github.com/owner/repo, owner/repo (github.com),
+  gitlab.com/group/project, https://gitlab.example.com/group/sub/project,
+  git@host:path.git. A /tree/<branch> suffix selects the branch; the other page
+  suffixes a browser URL carries (/blob, /pull, /-/merge_requests) are ignored.
+  Any host other than github.com and gitlab.com is GitLab unless --provider github.
+
+GitHub (github.com remote, or a GitHub TARGET / --project):
+  Inside a clone, scans the local .github/workflows and the repository settings.
+  With a TARGET or --project, fetches the workflows through the GitHub API.
+  Token: GH_TOKEN (GH_ENTERPRISE_TOKEN for a GitHub Enterprise Server host).
+
+GitLab (gitlab.com or self-hosted remote, or a GitLab TARGET / --gitlab-url):
   Connects to GitLab, retrieves CI/CD configuration and project settings, and runs
   checks including pipeline origins, images, tags, and branch protection.
-  Required environment variable: GITLAB_TOKEN, unless --platform is set: platform
-  mode reads the configuration and project settings from the platform, so a CI job
-  can run with no GitLab token at all.
+  Token: GITLAB_TOKEN, unless --platform is set: platform mode reads the
+  configuration and project settings from the platform, so a CI job can run with
+  no GitLab token at all.
 
-GitHub path (when origin is GitHub and --gitlab-url / --project are not set):
-  Scans local .github/workflows only (Rego). No GitLab token. Some flags apply only
-  to the GitLab API path (see README).
+Every run keeps its JSON report in the user cache directory, under
+plumber/runs/<provider>/<owner>/<repo>.json (plumber/runs/local/<hash>.json
+without a project), where plumber explain -a N reads an attack path back.
 
-Flags (auto-detected from git remote if not specified):
+Flags (auto-detected from git remote if not specified; TARGET sets them for you):
   --gitlab-url    GitLab instance URL (auto-detected from git remote)
+  --github-url    GitHub Enterprise Server API host (empty = api.github.com)
   --project       Full path of the project (auto-detected from git remote)
+  --provider      Force github or gitlab when the host does not tell
 
 Optional flags:
   --config           Path to .plumber.yaml config file (default: .plumber.yaml)
@@ -116,6 +152,7 @@ Optional flags:
   --branch           Branch to analyze (defaults to project's default branch)
   --print            Print the human-readable report and, on a terminal, the progress bar (default: true). Log verbosity is controlled by --verbose, file outputs by --output/--sarif/...
   --output           Write JSON results to file (optional)
+  --junit            Write a JUnit XML report to file (for GitLab MR test summary widgets)
   --pbom             Write PBOM (Pipeline Bill of Materials) to file (optional)
   --pbom-cyclonedx   Write PBOM in CycloneDX format for integration with security tools
   --mr-comment       Post/update a Plumber comment on the merge request (requires api scope, merge request pipeline only)
@@ -124,13 +161,15 @@ Optional flags:
   --score-point      Same as --score plus full points breakdown in stdout and MR comment (optional; wins if both set)
   --score-push       Publish this repo's Plumber Score to the hosted badge service (CI only; a local run is a no-op) (optional)
   --score-endpoint   Score service base URL (default https://score.getplumber.io); override only for a self-hosted score service (optional)
+  --score-profile    Scoring formula: v4 (attack paths, default) or v3 (per-code severities)
   --controls         Run only listed controls (comma-separated)
   --skip-controls    Skip listed controls (comma-separated)
   --no-controls      Run no control at all: collect the pipeline, write the requested inventory
                      artifacts (PBOM, JSON, CSV, OCSF), skip evaluation, withhold the score, exit 0.
                      Every control reports as skipped, never passed. --sarif / --glsast are NOT
-                     written (an empty security report clears existing alerts). Overrides the
-                     controls enabled in .plumber.yaml; cannot be combined with --controls /
+                     written (an empty security report clears existing alerts); --junit is
+                     written with every control marked skipped. Overrides the controls enabled
+                     in .plumber.yaml; cannot be combined with --controls /
                      --skip-controls
   --fail-warnings    Treat configuration warnings as errors (exit 2)
   --ci-config-path   Override the CI configuration file path (default: auto-detected from GitLab project settings, usually .gitlab-ci.yml)
@@ -144,17 +183,23 @@ Examples:
   # Set token via environment variable
   export GITLAB_TOKEN=glpat-xxxx
 
-  # Analyze current repo (auto-detects GitLab URL and project from git remote)
+  # Analyze the current repo (provider, host and project from the git remote)
   plumber analyze
 
-  # Analyze a specific project
+  # Analyze another repository, on GitHub or GitLab
+  plumber analyze github.com/owner/repo
+  plumber analyze https://gitlab.com/mygroup/myproject
+  plumber analyze https://gitlab.example.com/mygroup/myproject/-/tree/release
+
+  # The same with explicit flags
+  plumber analyze --provider github --project owner/repo
   plumber analyze --gitlab-url https://gitlab.com --project mygroup/myproject
 
   # Analyze with custom config and a relaxed score gate
-  plumber analyze --gitlab-url https://gitlab.com --project mygroup/myproject --config custom.yaml --min-points 80
+  plumber analyze gitlab.com/mygroup/myproject --config custom.yaml --min-points 80
 
   # Analyze and save JSON to file (no stdout)
-  plumber analyze --gitlab-url https://gitlab.com --project mygroup/myproject --print=false --output results.json
+  plumber analyze gitlab.com/mygroup/myproject --print=false --output results.json
 
   # Analyze a project that uses a custom CI configuration file path
   plumber analyze --ci-config-path my-custom-ci.yml
@@ -193,10 +238,13 @@ func init() {
 	analyzeCmd.Flags().StringVar(&defaultBranch, "branch", "", "Branch to analyze (defaults to project's default branch)")
 	analyzeCmd.Flags().BoolVar(&printOutput, "print", true, "Print the human-readable report (and, on a terminal, the progress bar); JSON/SARIF file outputs are unaffected")
 	analyzeCmd.Flags().StringVarP(&outputFile, "output", "o", "", "Write JSON results to file")
+	analyzeCmd.Flags().StringVar(&debugFile, "debug", "", "Write a markdown report of every GitHub request and the rate limit to file (bare --debug: "+defaultDebugFile+")")
+	analyzeCmd.Flags().Lookup("debug").NoOptDefVal = defaultDebugFile
 	analyzeCmd.Flags().StringVar(&pbomFile, "pbom", "", "Write PBOM (Pipeline Bill of Materials) to file")
 	analyzeCmd.Flags().StringVar(&pbomCycloneDXFile, "pbom-cyclonedx", "", "Write PBOM in CycloneDX format (for security tool integration)")
 	analyzeCmd.Flags().StringVar(&sarifFile, "sarif", "", "Write SARIF 2.1.0 results to file (for GitHub Code Scanning / GitLab Security Dashboard)")
 	analyzeCmd.Flags().StringVar(&glsastFile, "glsast", "", "Write a GitLab SAST report (gl-sast-report.json) to file (for the GitLab Security Dashboard / MR widget)")
+	analyzeCmd.Flags().StringVar(&junitFile, "junit", "", "Write a JUnit XML report to file (for GitLab MR test summary widgets)")
 	analyzeCmd.Flags().StringVar(&csvFile, "csv", "", "Write CSV results to file")
 	analyzeCmd.Flags().StringVar(&ocsfFile, "ocsf", "", "Write OCSF Compliance Finding results (JSON array) to file (for OCSF-consuming tools and GRC platforms)")
 	analyzeCmd.Flags().BoolVar(&mrComment, "mr-comment", false, "Post/update a compliance comment on the merge request (requires api scope token; only works in merge request pipelines)")
@@ -206,11 +254,13 @@ func init() {
 	analyzeCmd.Flags().BoolVar(&pushScore, "score-push", false, "Publish this repo's Plumber Score to the hosted badge service (CI only; needs a CI OIDC id-token, so a local run is a no-op)")
 	analyzeCmd.Flags().StringVar(&scoreEndpoint, "score-endpoint", "", "Score service base URL (default https://score.getplumber.io); override only for a self-hosted score service")
 	analyzeCmd.Flags().StringVar(&platformURL, "platform", "", "Plumber platform base URL; turns on platform mode (policies and collected data come from the platform) and pushes this run's full results there over CI OIDC, taking precedence over --score-push")
+	analyzeCmd.Flags().BoolVar(&platformAllowHTTP, "platform-allow-http", false, "Allow --platform to be plain http for a non-loopback host; without it, http to anything but localhost/127.0.0.0/8/::1 is refused before any credential is sent")
 	analyzeCmd.Flags().StringVar(&controlsFilter, "controls", "", "Run only listed controls (comma-separated)")
 	analyzeCmd.Flags().StringVar(&skipControls, "skip-controls", "", "Skip listed controls (comma-separated)")
 	analyzeCmd.Flags().BoolVar(&noControls, "no-controls", false, "Run no controls at all: collect the pipeline and write the requested inventory artifacts (PBOM, JSON, CSV, OCSF), skip evaluation, withhold the score, and never fail the gate")
 	analyzeCmd.Flags().BoolVar(&failWarnings, "fail-warnings", false, "Treat configuration warnings as errors (exit 2)")
 	analyzeCmd.Flags().StringVar(&ciConfigPath, "ci-config-path", "", "Override the CI configuration file path (default: auto-detected from GitLab project settings, usually .gitlab-ci.yml)")
+	analyzeCmd.Flags().StringVar(&scoreProfile, "score-profile", defaultScoreProfile, "Scoring formula: v4 (attack paths, default) or v3 (per-code severities)")
 
 	for flag, envKey := range envKeys {
 		if f := analyzeCmd.Flags().Lookup(flag); f != nil {
@@ -268,8 +318,19 @@ func buildRunHeaderRows(providerName string, result *control.AnalysisResult, con
 		platform += " · " + conf.GithubAPIHost
 	}
 	rows = append(rows, headerRow{"Platform", platform})
+	if providerName == "github" {
+		rows = append(rows, headerRow{"Auth", githubAuthValue(conf.GithubAPIHost)})
+	}
 
-	if conf.ConfigFilePath != "" {
+	// In platform mode the controls, their configuration and the verdict all
+	// come from the platform's policies (spec s2). Naming a local file (or
+	// the built-in default) here would assert a configuration this run did
+	// not evaluate, which is the wrong-verdict reading the mode exists to
+	// remove (QUESTIONS row 44).
+	switch {
+	case platformPolicyMode(conf.NoControls):
+		rows = append(rows, headerRow{"Config", "the platform's policies"})
+	case conf.ConfigFilePath != "":
 		rows = append(rows, headerRow{"Config", conf.ConfigFilePath})
 	}
 	switch result.CIConfigSource {
@@ -341,8 +402,15 @@ func loadEmbeddedDefaultConfig() (*configuration.PlumberConfig, string, []string
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("failed to load built-in default config: %w", err)
 	}
-	fmt.Fprintln(os.Stderr, "No .plumber.yaml found; using Plumber's built-in default configuration.")
-	fmt.Fprintln(os.Stderr, "Generate your own with 'plumber config generate' ('plumber config init' for the interactive wizard); see the default with 'plumber config view'.")
+	// Silent in platform mode: the embedded default is still loaded (the
+	// collection needs a configuration to run), but it is not what produced
+	// the verdict, so announcing it - and telling the operator to author
+	// their own - would point them at a file the report never used (spec
+	// s2). The run header says where the configuration came from instead.
+	if !platformPolicyMode(noControls) {
+		fmt.Fprintln(os.Stderr, "No .plumber.yaml found; using Plumber's built-in default configuration.")
+		fmt.Fprintln(os.Stderr, "Generate your own with 'plumber config generate' ('plumber config init' for the interactive wizard); see the default with 'plumber config view'.")
+	}
 	return pc, path, warnings, nil
 }
 
@@ -384,7 +452,11 @@ func validateProviderFlags(flags analyzeFlags) error {
 	return nil
 }
 
-// parseControlsFilters validates and parses the --controls / --skip-controls flags.
+// parseControlsFilters validates and parses the --controls / --skip-controls
+// flags. On a linked run the validation still applies, but the returned
+// filters are always empty: the platform's resolved policies decide which
+// controls run, so a local job-level filter is ignored the same way a local
+// threshold is (row 64).
 func parseControlsFilters() (includeOnly, skip []string, err error) {
 	if controlsFilter != "" && skipControls != "" {
 		return nil, nil, fmt.Errorf("--controls and --skip-controls cannot be used together")
@@ -402,12 +474,22 @@ func parseControlsFilters() (includeOnly, skip []string, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// A linked run evaluates the platform's policies, and the platform's
+	// policy configuration is the ONLY way to exclude a control from it
+	// (platform decision row 64). A job-level filter here silently changed
+	// what every resolved policy evaluated and pushed, which is the same
+	// wrong-verdict failure platform mode exists to remove. The validation
+	// above still runs: a contradictory invocation is a broken pipeline in
+	// either mode, and platformModeNotices says the flags were ignored.
+	if platformPolicyMode(noControls) {
+		return nil, nil, nil
+	}
 	return includeOnly, skip, nil
 }
 
 // dispatchGitHub runs the GitHub analysis path and returns its result.
 // It is called after provider resolution confirms provider == "github".
-func dispatchGitHub(cmd *cobra.Command, flags analyzeFlags, remoteInfo *utils.GitRemoteInfo, controlsFilterList, skipControlsList []string) error {
+func dispatchGitHub(flags analyzeFlags, remoteInfo *utils.GitRemoteInfo, controlsFilterList, skipControlsList []string) error {
 	if flags.projectFromFlag {
 		ref := ""
 		if flags.branchFromFlag {
@@ -553,36 +635,40 @@ func buildGitLabConf(
 // envKeys maps each analyze flag to the environment variable that overrides it
 // when the flag is not set explicitly on the command line (flags always win).
 var envKeys = map[string]string{
-	"gitlab-url":     "PLUMBER_ANALYZE_GITLAB_URL",
-	"github-url":     "PLUMBER_ANALYZE_GITHUB_URL",
-	"project":        "PLUMBER_ANALYZE_PROJECT",
-	"provider":       "PLUMBER_ANALYZE_PROVIDER",
-	"branch":         "PLUMBER_ANALYZE_BRANCH",
-	"config":         "PLUMBER_ANALYZE_CONFIG",
-	"threshold":      "PLUMBER_ANALYZE_THRESHOLD",
-	"min-score":      "PLUMBER_ANALYZE_MIN_SCORE",
-	"min-points":     "PLUMBER_ANALYZE_MIN_POINTS",
-	"print":          "PLUMBER_ANALYZE_PRINT",
-	"output":         "PLUMBER_ANALYZE_OUTPUT",
-	"pbom":           "PLUMBER_ANALYZE_PBOM",
-	"pbom-cyclonedx": "PLUMBER_ANALYZE_PBOM_CYCLONEDX",
-	"sarif":          "PLUMBER_ANALYZE_SARIF",
-	"glsast":         "PLUMBER_ANALYZE_GLSAST",
-	"csv":            "PLUMBER_ANALYZE_CSV",
-	"ocsf":           "PLUMBER_ANALYZE_OCSF",
-	"mr-comment":     "PLUMBER_ANALYZE_MR_COMMENT",
-	"badge":          "PLUMBER_ANALYZE_BADGE",
-	"score":          "PLUMBER_ANALYZE_SCORE",
-	"score-point":    "PLUMBER_ANALYZE_SCORE_POINT",
-	"score-push":     "PLUMBER_ANALYZE_SCORE_PUSH",
-	"score-endpoint": "PLUMBER_ANALYZE_SCORE_ENDPOINT",
-	"platform":       "PLUMBER_ANALYZE_PLATFORM",
-	"controls":       "PLUMBER_ANALYZE_CONTROLS",
-	"skip-controls":  "PLUMBER_ANALYZE_SKIP_CONTROLS",
-	"no-controls":    "PLUMBER_ANALYZE_NO_CONTROLS",
-	"fail-warnings":  "PLUMBER_ANALYZE_FAIL_WARNINGS",
-	"ci-config-path": "PLUMBER_ANALYZE_CI_CONFIG_PATH",
-	"verbose":        "PLUMBER_ANALYZE_VERBOSE",
+	"gitlab-url":          "PLUMBER_ANALYZE_GITLAB_URL",
+	"github-url":          "PLUMBER_ANALYZE_GITHUB_URL",
+	"project":             "PLUMBER_ANALYZE_PROJECT",
+	"provider":            "PLUMBER_ANALYZE_PROVIDER",
+	"branch":              "PLUMBER_ANALYZE_BRANCH",
+	"config":              "PLUMBER_ANALYZE_CONFIG",
+	"threshold":           "PLUMBER_ANALYZE_THRESHOLD",
+	"min-score":           "PLUMBER_ANALYZE_MIN_SCORE",
+	"min-points":          "PLUMBER_ANALYZE_MIN_POINTS",
+	"print":               "PLUMBER_ANALYZE_PRINT",
+	"output":              "PLUMBER_ANALYZE_OUTPUT",
+	"pbom":                "PLUMBER_ANALYZE_PBOM",
+	"pbom-cyclonedx":      "PLUMBER_ANALYZE_PBOM_CYCLONEDX",
+	"sarif":               "PLUMBER_ANALYZE_SARIF",
+	"glsast":              "PLUMBER_ANALYZE_GLSAST",
+	"junit":               "PLUMBER_ANALYZE_JUNIT",
+	"csv":                 "PLUMBER_ANALYZE_CSV",
+	"ocsf":                "PLUMBER_ANALYZE_OCSF",
+	"mr-comment":          "PLUMBER_ANALYZE_MR_COMMENT",
+	"badge":               "PLUMBER_ANALYZE_BADGE",
+	"score":               "PLUMBER_ANALYZE_SCORE",
+	"score-point":         "PLUMBER_ANALYZE_SCORE_POINT",
+	"score-push":          "PLUMBER_ANALYZE_SCORE_PUSH",
+	"score-endpoint":      "PLUMBER_ANALYZE_SCORE_ENDPOINT",
+	"platform":            "PLUMBER_ANALYZE_PLATFORM",
+	"platform-allow-http": "PLUMBER_ANALYZE_PLATFORM_ALLOW_HTTP",
+	"controls":            "PLUMBER_ANALYZE_CONTROLS",
+	"skip-controls":       "PLUMBER_ANALYZE_SKIP_CONTROLS",
+	"no-controls":         "PLUMBER_ANALYZE_NO_CONTROLS",
+	"fail-warnings":       "PLUMBER_ANALYZE_FAIL_WARNINGS",
+	"ci-config-path":      "PLUMBER_ANALYZE_CI_CONFIG_PATH",
+	"verbose":             "PLUMBER_ANALYZE_VERBOSE",
+	"debug":               "PLUMBER_ANALYZE_DEBUG",
+	"score-profile":       "PLUMBER_ANALYZE_SCORE_PROFILE",
 }
 
 func envStringFallback(cmd *cobra.Command, flag, envKey string, dest *string) error {
@@ -650,6 +736,33 @@ func resolveGateFlags(cmd *cobra.Command) error {
 	return nil
 }
 
+// validateScoreProfile refuses anything but "v3" or "v4", case-insensitive
+// and trimmed; everything downstream (control.ScoreProfile, the formula
+// switch in control.ComputeScoreForProfile) trusts this already ran.
+func validateScoreProfile(p string) error {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "v3", "v4":
+		return nil
+	}
+	return fmt.Errorf("--score-profile must be v3 or v4 (got %q)", p)
+}
+
+// scoreProfileV4 reports whether score was actually priced under the
+// contextual (attack-path) formula, not merely whether --score-profile v4
+// was requested: control.ComputeScoreForProfile falls back to plain v3
+// pricing when the situation facts never evaluated (invariant I3, never a
+// fake verdict; control/score_profile.go's situationUnavailable), and the
+// fallback's ProfileID stays "scoring-v3" even though control.ScoreProfile
+// itself still reads "v4". Gating every v4-only render block on the bare
+// flag would show that fallback's real v3-priced findings under this
+// run's v4 severity defaults (Low for everything but a gate code),
+// understating a finding the banner's own v3 score prices at its full
+// registered severity. Every render decision in this file and in
+// render_details.go reads this, never control.ScoreProfile directly.
+func scoreProfileV4(score *control.PlumberScoreResult) bool {
+	return score != nil && score.ProfileID == control.PlumberScoreProfileIDV4
+}
+
 func envFloat64Fallback(cmd *cobra.Command, flag, envKey string, dest *float64) error {
 	if !cmd.Flags().Changed(flag) {
 		if v := os.Getenv(envKey); v != "" {
@@ -664,6 +777,7 @@ func envFloat64Fallback(cmd *cobra.Command, flag, envKey string, dest *float64) 
 }
 
 func runAnalyze(cmd *cobra.Command, args []string) error {
+	useReportColor(detectTermCaps().Color)
 	if err := envBoolFallback(cmd, "verbose", envKeys["verbose"], &verbose); err != nil {
 		return err
 	} else if verbose {
@@ -684,22 +798,30 @@ func runAnalyze(cmd *cobra.Command, args []string) error {
 		func() error { return envStringFallback(cmd, "branch", envKeys["branch"], &defaultBranch) },
 		func() error { return envStringFallback(cmd, "config", envKeys["config"], &configFile) },
 		func() error { return envStringFallback(cmd, "output", envKeys["output"], &outputFile) },
+		func() error { return resolveDebugFile(cmd) },
 		func() error { return envStringFallback(cmd, "pbom", envKeys["pbom"], &pbomFile) },
 		func() error {
 			return envStringFallback(cmd, "pbom-cyclonedx", envKeys["pbom-cyclonedx"], &pbomCycloneDXFile)
 		},
 		func() error { return envStringFallback(cmd, "sarif", envKeys["sarif"], &sarifFile) },
 		func() error { return envStringFallback(cmd, "glsast", envKeys["glsast"], &glsastFile) },
+		func() error { return envStringFallback(cmd, "junit", envKeys["junit"], &junitFile) },
 		func() error { return envStringFallback(cmd, "csv", envKeys["csv"], &csvFile) },
 		func() error { return envStringFallback(cmd, "ocsf", envKeys["ocsf"], &ocsfFile) },
 		func() error {
 			return envStringFallback(cmd, "score-endpoint", envKeys["score-endpoint"], &scoreEndpoint)
 		},
 		func() error { return envStringFallback(cmd, "platform", envKeys["platform"], &platformURL) },
+		func() error {
+			return envBoolFallback(cmd, "platform-allow-http", envKeys["platform-allow-http"], &platformAllowHTTP)
+		},
 		func() error { return envStringFallback(cmd, "controls", envKeys["controls"], &controlsFilter) },
 		func() error { return envStringFallback(cmd, "skip-controls", envKeys["skip-controls"], &skipControls) },
 		func() error {
 			return envStringFallback(cmd, "ci-config-path", envKeys["ci-config-path"], &ciConfigPath)
+		},
+		func() error {
+			return envStringFallback(cmd, "score-profile", envKeys["score-profile"], &scoreProfile)
 		},
 		func() error { return envFloat64Fallback(cmd, "threshold", envKeys["threshold"], &threshold) },
 		func() error { return envStringFallback(cmd, "min-score", envKeys["min-score"], &minScore) },
@@ -722,6 +844,19 @@ func runAnalyze(cmd *cobra.Command, args []string) error {
 	// is set, so this one check covers both an explicit flag and the env var.
 	configExplicitlySet = cmd.Flags().Changed("config")
 
+	// The positional target is applied after the env fallbacks so that a
+	// coordinate given both ways is checked for agreement, and before the
+	// flags are read so that everything downstream sees it as flags.
+	if len(args) == 1 {
+		target, err := parseAnalyzeTarget(args[0], providerFlag)
+		if err != nil {
+			return err
+		}
+		if err := applyAnalyzeTarget(cmd.Flags(), target); err != nil {
+			return err
+		}
+	}
+
 	flags := readAnalyzeFlags(cmd)
 
 	if err := validateProviderFlags(flags); err != nil {
@@ -731,6 +866,11 @@ func runAnalyze(cmd *cobra.Command, args []string) error {
 	if err := resolveGateFlags(cmd); err != nil {
 		return err
 	}
+
+	if err := validateScoreProfile(scoreProfile); err != nil {
+		return err
+	}
+	control.ScoreProfile = strings.ToLower(strings.TrimSpace(scoreProfile))
 
 	controlsFilterList, skipControlsList, err := parseControlsFilters()
 	if err != nil {
@@ -746,7 +886,10 @@ func runAnalyze(cmd *cobra.Command, args []string) error {
 	}
 
 	if providerName == "github" {
-		return dispatchGitHub(cmd, flags, remoteInfo, controlsFilterList, skipControlsList)
+		return dispatchGitHub(flags, remoteInfo, controlsFilterList, skipControlsList)
+	}
+	if debugFile != "" {
+		logrus.Warn("--debug reports GitHub requests only; no report is written for a GitLab analyze")
 	}
 
 	remote, err := resolveGitLabTarget(flags, remoteInfo)
@@ -775,6 +918,7 @@ func runAnalyze(cmd *cobra.Command, args []string) error {
 
 	conf := buildGitLabConf(cleanGitlabURL, gitlabToken, flags, remote, plumberConfig, controlsFilterList, skipControlsList)
 	conf.ConfigFilePath = configPath
+	platformModeNotices(conf)
 
 	p, ok := plumberprovider.Get("gitlab")
 	if !ok {
@@ -784,8 +928,15 @@ func runAnalyze(cmd *cobra.Command, args []string) error {
 	// Platform mode resolves its policy set, snapshot and CI configuration
 	// BEFORE collection, because what it resolves decides which lanes
 	// collection needs to run at all. Returns nil (and changes nothing)
-	// unless --platform is set.
-	conf.PlatformRun = setupPlatformMode(p, conf)
+	// unless --platform is set. A non-nil error is a configuration error
+	// (row 46: a plain-http endpoint refused without --platform-allow-http)
+	// and fails the run before any credential is sent.
+	rc, err := setupPlatformMode(p, conf)
+	if err != nil {
+		return err
+	}
+	conf.PlatformRun = rc
+	applyCollectionScope(p, conf)
 	reportPlatformMode(conf.PlatformRun)
 
 	return runWithProvider(p, cmd, conf, controlsFilterList, skipControlsList)
@@ -857,7 +1008,12 @@ func parseControlsFilter(raw string) ([]string, error) {
 // buildAnalysisJSONReport assembles the ordered analysis JSON payload. The
 // same bytes are written to --output and pushed to the score service, so the
 // stored badge record and the file on disk can never diverge.
-func buildAnalysisJSONReport(result *control.AnalysisResult, pc *configuration.PlumberConfig, s complianceSummary, p jsonOutputParams) ([]byte, error) {
+//
+// runs and verdict are the platform-mode inputs (spec s5), nil everywhere
+// else: the evaluated policy runs become the `policies` array, and the push
+// response's global score becomes the single top-level `plumberScore`. Passed
+// nil/nil a report is byte-for-byte what it has always been.
+func buildAnalysisJSONReport(result *control.AnalysisResult, pc *configuration.PlumberConfig, s complianceSummary, p jsonOutputParams, runs []policyRun, verdict *platformVerdict) ([]byte, error) {
 	score, scoreMode, provider, includeOnly, skip :=
 		s.score, s.scoreMode, p.provider, p.includeOnly, p.skip
 	// Marshal AnalysisResult into a generic map so the per-control
@@ -878,15 +1034,63 @@ func buildAnalysisJSONReport(result *control.AnalysisResult, pc *configuration.P
 	// gate emits minPoints / minScore; the deprecated --threshold gate emits
 	// threshold for the pipelines still supplying it. The compliance
 	// percentage itself is gone (#320) — plumberScore is the grade.
-	if s.thresholdSet {
-		output["threshold"] = s.threshold
+	//
+	// In platform mode none of them ran (spec s4: every local gate is inert),
+	// so none of them is emitted: a minPoints key beside a verdict the
+	// platform produced would read as the gate that decided it.
+	if !s.platformMode {
+		if s.thresholdSet {
+			output["threshold"] = s.threshold
+		} else {
+			if s.pointsGateActive() {
+				output["minPoints"] = s.minPoints
+			}
+			if s.minScore != "" {
+				output["minScore"] = s.minScore
+			}
+		}
+	}
+	// The reported commit is the resolved one, never the "HEAD" placeholder a
+	// --project run leaves in HeadCommitSha (#443). When nothing real
+	// resolved, headCommitSha is omitted rather than emitted as "HEAD".
+	if result.ArtifactCommitSHA != "" {
+		output["headCommitSha"] = result.ArtifactCommitSHA
 	} else {
-		if s.pointsGateActive() {
-			output["minPoints"] = s.minPoints
-		}
-		if s.minScore != "" {
-			output["minScore"] = s.minScore
-		}
+		delete(output, "headCommitSha")
+	}
+	// The verifier of the hosted score service reads these three keys
+	// (monorepo spec 2026-10-30, section 4.1). cliVersion names the binary
+	// that produced the report; configFileSha256 is the sha256 of the raw
+	// committed .plumber.yaml bytes the run loaded (empty for the embedded
+	// default), so the service can compare it with the file at the analyzed
+	// commit without parsing; ci names the Actions run, when there is one.
+	output["cliVersion"] = Version
+	output["configFileSha256"] = configFileSha256(pc)
+	if ci, ok := actionsRunInfo(); ok {
+		output["ci"] = ci
+	}
+	// analyzeBranch gets the same treatment: the marshal above seeds it from
+	// the raw AnalyzeBranch (which can be the "HEAD" placeholder), so when no
+	// real ref resolved it is deleted rather than left leaking that value.
+	if result.ArtifactRef != "" {
+		output["analyzeBranch"] = result.ArtifactRef
+	} else {
+		delete(output, "analyzeBranch")
+	}
+	// The analyzed CI config (the merged pipeline content, #443) is a local
+	// artifact for the AI pipeline; it is not exported to the hosted score
+	// service, so drop it from the score-push payload. The report on disk keeps
+	// it; every other key stays byte-identical between the two.
+	if p.forScorePush {
+		delete(output, "analyzedCiConfig")
+	}
+	// capabilities is an inventory ("this job does X"), not a verdict: it
+	// carries over --no-controls and platform mode exactly like the PBOM and
+	// the platform push (spec 4.4, 6). omitempty by hand, since this report
+	// is a map, not a struct: a run that recognized nothing stays
+	// byte-identical to a report built before this key existed.
+	if len(p.capabilities) > 0 {
+		output["capabilities"] = p.capabilities
 	}
 	output["passed"] = s.passed()
 	// `passed` means "the gate was met", and under --no-controls there was no
@@ -895,8 +1099,38 @@ func buildAnalysisJSONReport(result *control.AnalysisResult, pc *configuration.P
 	if p.noControls {
 		output["noControls"] = true
 	}
-	if scoreMode && score != nil {
+	// !s.platformMode is belt and braces: the summary already leaves score nil
+	// in platform mode (buildComplianceSummary), and this is the one place a
+	// local grade could still reach the file if that ever changed.
+	//
+	// scoreWithheld is the terminal banner's own condition: a degraded run
+	// shows no score, so its report (and the run cache `plumber explain -a`
+	// reads back) carries neither the score nor its path blocks.
+	if !scoreWithheld(score, scoreMode, result.DataCollectionDegraded) && !s.platformMode {
 		output["plumberScore"] = score
+		// Each path's block as the terminal prints it, its findings
+		// included, so `plumber explain -a` reads a report back without the
+		// run: the block's words come from facts the paths do not carry.
+		// The score service has no use for them.
+		if len(score.Paths) > 0 && !p.forScorePush {
+			output["pathBlocks"] = jsonPathBlocks(score.Paths, result.Findings, defaultBranchOf(result))
+		}
+	}
+	// Platform mode replaces both of the above (spec s5). `passed` is the
+	// platform's gate verdict, the only gate there is; `plumberScore` is the
+	// platform's own global score and is ABSENT when the push returned none,
+	// because the alternative is a locally computed figure the platform never
+	// agreed to - exactly the wrong-verdict failure the mode exists to remove
+	// (QUESTIONS row 44).
+	if s.platformMode {
+		output["passed"] = platformGatePassed(verdict)
+		output["policies"] = platformPolicyReportEntries(runs)
+		if verdict != nil && verdict.GlobalScore != nil {
+			output["plumberScore"] = map[string]any{
+				"letter": verdict.GlobalScore.Letter,
+				"points": verdict.GlobalScore.Points,
+			}
+		}
 	}
 	// `partialControls` surfaces the postflight-skipped story so CI
 	// consumers can detect "we couldn't fully evaluate X" without
@@ -912,9 +1146,28 @@ func buildAnalysisJSONReport(result *control.AnalysisResult, pc *configuration.P
 	// comments and formatting never leave the repo) plus a content hash. The
 	// CLI does NOT classify standard-vs-custom (it's the untrusted client); the
 	// score service classifies server-side from this object and its hash.
-	output["plumberConfig"] = buildPlumberConfigBlock(pc)
-	for k, v := range legacyResultsByName(result, pc, provider, includeOnly, skip, p.noControls) {
-		output[k] = v
+	//
+	// Both blocks below are the LOCAL configuration's view: plumberConfig names
+	// the local file as the policy that produced the grade, and the per-control
+	// *Result blocks are control.GitLabControls(pc) evaluated over the local
+	// findings. In platform mode neither is true of this run - the policies
+	// produced the verdict, one control set each - so both are omitted rather
+	// than published beside a platform score they had no part in. The
+	// `policies` array is the per-control view there, and platformMode tells a
+	// consumer why the blocks it used to parse are gone.
+	if s.platformMode {
+		output["platformMode"] = true
+		// notEvaluable is the same thing in miniature: a per-control claim
+		// keyed on the local catalog, so the top-level key goes with them.
+		// The marks themselves are not lost: every applied policy entry
+		// carries its own run's marks in its own notEvaluable object
+		// (platformPolicyReportEntries).
+		delete(output, "notEvaluable")
+	} else {
+		output["plumberConfig"] = buildPlumberConfigBlock(pc)
+		for k, v := range legacyResultsByName(result, pc, provider, includeOnly, skip, p.noControls) {
+			output[k] = v
+		}
 	}
 
 	// Top-level aggregate blocks (pipelineOriginMetrics +
@@ -934,6 +1187,8 @@ func buildAnalysisJSONReport(result *control.AnalysisResult, pc *configuration.P
 			"originAction":                         s.ActionRefsTotal,
 			"originActionUnpinned":                 s.ActionRefsUnpinned,
 			"originActionTrustedExempt":            s.ActionRefsExempt,
+			"originActionNested":                   s.ActionRefsNested,
+			"unexpandedActions":                    len(result.UnexpandedActions),
 			"originReusableWorkflow":               s.ReusableCalls,
 			"originReusableWorkflowSecretsInherit": s.ReusableCallsSecretsInherit,
 			"originTotal":                          s.ActionRefsTotal + s.ReusableCalls,
@@ -998,43 +1253,96 @@ func parsePolicyObject(rawCfg string) map[string]any {
 	if err := yaml.Unmarshal([]byte(rawCfg), &parsed); err != nil {
 		return map[string]any{}
 	}
-	obj, ok := normalizeYAMLValue(parsed).(map[string]any)
+	obj, ok := gitlab.NormalizeYAMLValue(parsed).(map[string]any)
 	if !ok {
 		return map[string]any{}
 	}
 	return obj
 }
 
-// normalizeYAMLValue rewrites yaml.v2's map[any]any into JSON-encodable
-// map[string]any, recursively, leaving scalars and slices intact.
-func normalizeYAMLValue(v any) any {
-	switch t := v.(type) {
-	case map[any]any:
-		m := make(map[string]any, len(t))
-		for k, val := range t {
-			m[fmt.Sprint(k)] = normalizeYAMLValue(val)
+// platformPolicyReportEntries renders the report's `policies` array: one entry
+// per resolved policy of every run, in /context order, carrying the same
+// findings and the same score the push reports for it (buildPolicyResults),
+// so the file and the record cannot disagree about what a policy found.
+//
+// The two sets are not identical, on purpose: the report lists EVERY resolved
+// policy, marking the ones that were not evaluated `applied:false` with a null
+// score, while the push omits those entirely (it records results, and there is
+// no result to record). The file is the run's own account, and a policy that
+// silently vanished from it would read as one that was never assigned.
+//
+// The finding objects inside an entry are the ones the report already emits
+// per control (projectFinding). They are FROZEN bytes: the platform hashes a
+// finding object into that finding's identity (#467), so the policy dimension
+// is carried by the array entry and nothing is added to a finding.
+//
+// A run that was not applied carries a null score, null findings and a null
+// notEvaluable rather than a zero score and empty collections: it evaluated
+// nothing, and an empty verdict would read as a policy that found nothing
+// wrong.
+//
+// notEvaluable is the entry's own copy of the run's marks (control name ->
+// reason). It is the only place they reach a machine consumer in platform
+// mode: the report's top-level notEvaluable key is deleted there because it
+// is keyed on the LOCAL catalog, and a control a policy could not evaluate
+// must never read as an evaluated, clean one. It is emitted as an object even
+// when the run marked nothing, so a parser reads one shape.
+func platformPolicyReportEntries(runs []policyRun) []map[string]any {
+	out := make([]map[string]any, 0, len(runs))
+	for _, run := range runs {
+		var score any
+		var findings any
+		var notEvaluable any
+		if run.Applied {
+			// run.Score is nil when this run's own control set evaluated
+			// nothing real (row 45: an empty tree, or every declared
+			// control config_required) - platformScoreFrom(nil) would send
+			// the zero-value {"points":0}, a fabricated score for a run
+			// that never produced one, so it is left absent instead.
+			if run.Score != nil {
+				score = platformScoreFrom(run.Score)
+			}
+			findings = projectFindings(run.Result.Findings, "job")
+			marks := make(map[string]string, len(run.Result.NotEvaluable))
+			for controlName, reason := range run.Result.NotEvaluable {
+				marks[controlName] = reason
+			}
+			notEvaluable = marks
 		}
-		return m
-	case []any:
-		for i := range t {
-			t[i] = normalizeYAMLValue(t[i])
+		for _, pol := range run.Policies {
+			var minPoints any
+			if pol.MinPoints != nil {
+				minPoints = *pol.MinPoints
+			}
+			entry := map[string]any{
+				"name": pol.Name,
+				// Only a real policy id is stamped, never the nil uuid the
+				// derived "[Plumber default]" placeholder carries: it is not
+				// a policies row (see realPolicyID).
+				"id":           realPolicyID(pol),
+				"enforcement":  string(pol.Enforcement),
+				"min_points":   minPoints,
+				"applied":      run.Applied,
+				"reason":       run.Reason,
+				"findings":     findings,
+				"notEvaluable": notEvaluable,
+			}
+			// An un-applied policy keeps the "score" key present with a
+			// null value (it never had the chance to evaluate anything,
+			// same as findings/notEvaluable above). An applied one that
+			// genuinely produced no score (row 45) omits the key entirely
+			// instead: null would read as "the platform decoded an absent
+			// score", which is not what happened here.
+			switch {
+			case !run.Applied:
+				entry["score"] = nil
+			case score != nil:
+				entry["score"] = score
+			}
+			out = append(out, entry)
 		}
-		return t
-	default:
-		return v
 	}
-}
-
-// writeJSONToFile builds the analysis JSON report and writes it to p.filePath.
-func writeJSONToFile(result *control.AnalysisResult, pc *configuration.PlumberConfig, s complianceSummary, p jsonOutputParams) error {
-	payload, err := buildAnalysisJSONReport(result, pc, s, p)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(p.filePath, payload, 0o644); err != nil {
-		return fmt.Errorf("failed to create output file: %w", err)
-	}
-	return nil
+	return out
 }
 
 // partialControlEntries lists controls whose evaluation was partial —
@@ -1064,8 +1372,17 @@ func partialControlEntries(result *control.AnalysisResult) []map[string]any {
 var analysisJSONLegacyKeyHead = []string{
 	"projectPath", "projectId", "defaultBranch",
 	"ciConfigSource", "ciValid", "ciMissing", "ciErrors",
+	// cliVersion, configFileSha256 and ci are the provenance keys the hosted
+	// score service's verifier reads (spec 2026-10-30 section 4.1); pinned
+	// next to the other run-identity fields rather than sorted into the
+	// generic middle group.
+	"cliVersion", "configFileSha256", "ci",
 	"pipelineOriginMetrics", "pipelineImageMetrics",
-	"minPoints", "minScore", "threshold", "passed", "plumberScore",
+	"minPoints", "minScore", "threshold", "passed", "plumberScore", "pathBlocks",
+	// platformMode and policies are the platform-mode block (spec s5); both
+	// are absent from every other run, so these entries change no standalone
+	// report.
+	"platformMode", "policies",
 }
 
 // analysisJSONLegacyKeyTail lists keys pinned to the END of the object, after
@@ -1184,17 +1501,11 @@ func marshalLegacyAnalysisJSONObject(output map[string]any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// ANSI color codes
-const (
-	colorReset       = "\033[0m"
-	colorRed         = "\033[31m"
-	colorGreen       = "\033[32m"
-	colorYellow      = "\033[33m"
-	colorBlue        = "\033[34m"
-	colorCyan        = "\033[36m"
-	colorGreenBright = "\033[92m"
-	colorBold        = "\033[1m"
-	colorDim         = "\033[2m"
+// ANSI color codes, set by useReportColor: empty when the report prints
+// without colour.
+var (
+	colorReset, colorRed, colorGreen, colorYellow, colorBlue, colorCyan string
+	colorGreenBright, colorOrange, colorBold, colorDim                  string
 )
 
 func severityTag(code control.ErrorCode) string {
@@ -1267,7 +1578,7 @@ func scoreLetterColor(letter string) string {
 	case "C":
 		return colorYellow
 	case "D":
-		return "\033[38;5;208m" // orange
+		return colorOrange
 	default:
 		return colorRed
 	}
@@ -1300,7 +1611,7 @@ func scoreBar(finalPoints float64, width int) string {
 	return full + track
 }
 
-// jsonOutputParams bundles the non-result arguments for writeJSONToFile.
+// jsonOutputParams bundles the non-result arguments for buildAnalysisJSONReport.
 type jsonOutputParams struct {
 	filePath    string
 	provider    string
@@ -1309,6 +1620,18 @@ type jsonOutputParams struct {
 	// noControls mirrors conf.NoControls so the report can say plainly that
 	// nothing was evaluated instead of leaving a consumer to infer it.
 	noControls bool
+	// forScorePush marks the payload built for the hosted score service rather
+	// than the local --output file. The analyzed CI config (the merged pipeline
+	// content, #443) is a local artifact for the AI pipeline and is kept out of
+	// the external payload; everything else is byte-identical.
+	forScorePush bool
+	// capabilities is the recognized-capabilities inventory (spec 4.4), the
+	// same providerPkg.CapabilitiesOf call the --pbom artifact and the
+	// platform push read, so the three documents never disagree about what
+	// the jobs do. Nil (not an empty slice) on GitHub and on any run that
+	// recognized nothing, which is what keeps the `capabilities` key out of
+	// the report rather than emitting `[]` (omitempty).
+	capabilities []capability.Match
 }
 
 // noControlsSkipReason is the SkipReason stamped on every control of a
@@ -1333,6 +1656,13 @@ type complianceSummary struct {
 	// which is what tells the gate and the renderer apart a deliberate
 	// zero-control run from a misconfiguration that evaluated nothing.
 	noControls bool
+	// platformMode: every local gate is inert, the platform's verdict is the
+	// exit code (spec s4).
+	//
+	// It is platformPolicyMode, so it is already false on a --no-controls
+	// run: that run takes the standalone branch and its artifacts are the
+	// standalone ones. Every writer may therefore read this field alone.
+	platformMode bool
 }
 
 // pointsGateActive reports whether the points gate applies: either it was set
@@ -1355,6 +1685,9 @@ func (s complianceSummary) gateErr() error {
 	// fail-closed further down exists to catch a run that MEANT to check
 	// something and checked nothing, which is not this.
 	if s.noControls {
+		return nil
+	}
+	if s.platformMode {
 		return nil
 	}
 	if s.thresholdSet {
@@ -1402,14 +1735,23 @@ func (s complianceSummary) gateLine() string {
 	if s.noControls {
 		return "no controls requested, nothing to score"
 	}
+	if s.platformMode {
+		return "enforcement comes from the platform's policies"
+	}
 	if s.thresholdSet {
 		return fmt.Sprintf("%.1f%% of controls passing, deprecated threshold %.0f%%", s.compliance, s.threshold)
 	}
 	if s.controlCount == 0 {
 		return "no controls evaluated, nothing to score"
 	}
+	// controlCount alone is not proof that anything real was checked: on
+	// GitHub it counts enabled controls whether or not their lane ever fed
+	// them, so a run whose enabled controls are all config_required carries
+	// a nonzero controlCount and a nil score. Say so in the same words as
+	// the zero-controlCount case above, rather than leaving the gate line
+	// blank (platform decision row 45).
 	if s.score == nil {
-		return ""
+		return "no control was evaluated, nothing to score"
 	}
 	requirements := []string{}
 	if s.pointsGateActive() {
@@ -1488,26 +1830,19 @@ func sortControlSummariesForIssuesTable(s []controlSummary) {
 	})
 }
 
-// printBanner renders the Plumber ASCII-art banner followed by the
-// tagline and community link. The banner keeps Plumber's signature
-// green color for brand recognition.
+// printBanner renders the Plumber wordmark followed by the
+// tagline and community link.
 func printBanner() {
-	asciiArt := lipgloss.NewStyle().Foreground(colPass).Bold(true).Render(
-		"  ██████╗ ██╗     ██╗   ██╗ ███╗   ███╗██████╗ ███████╗██████╗ \n" +
-			"  ██╔══██╗██║     ██║   ██║ ████╗ ████║██╔══██╗██╔════╝██╔══██╗\n" +
-			"  ██████╔╝██║     ██║   ██║ ██╔████╔██║██████╔╝█████╗  ██████╔╝\n" +
-			"  ██╔═══╝ ██║     ██║   ██║ ██║╚██╔╝██║██╔══██╗██╔══╝  ██╔══██╗\n" +
-			"  ██║     ███████╗╚██████╔╝ ██║ ╚═╝ ██║██████╔╝███████╗██║  ██║\n" +
-			"  ╚═╝     ╚══════╝ ╚═════╝  ╚═╝     ╚═╝╚═════╝ ╚══════╝╚═╝  ╚═╝",
-	)
 	fmt.Println()
-	fmt.Println(asciiArt)
+	for _, line := range renderBanner(detectTermCaps()) {
+		fmt.Println(line)
+	}
 	fmt.Printf("  %s  %s\n",
-		styleTitle.Render("CI/CD Compliance Scanner for GitLab & GitHub Actions"),
+		styleTitle.Render("CI/CD Security Scanner"),
 		styleMuted.Render("v"+Version),
 	)
 	fmt.Printf("  %s %s\n\n",
-		styleMuted.Render("Join our community:"),
+		styleMuted.Render("Share your feedback:"),
 		styleAccent.Render("https://getplumber.io/discord"),
 	)
 }
@@ -1542,27 +1877,70 @@ func printNoControlsWarning(result *control.AnalysisResult) {
 		fmt.Printf(fmtIndentPara, styleDim.Render("CI configuration file is missing from the project."))
 		return
 	}
-	fmt.Printf(fmtIndentLine, styleDim.Render("Data collection failed — no checks could run."))
+	fmt.Printf(fmtIndentLine, styleDim.Render("Data collection failed: no checks could run."))
 	fmt.Printf(fmtIndentPara, styleDim.Render("Re-run with --verbose for details."))
 }
 
 // findingsToItems converts a slice of OPA findings into the parallel
-// (codes, items) slices used by the table and group renderers.
-func findingsToItems(findings []opaengine.Finding) ([]control.ErrorCode, []detailedFinding) {
+// (codes, items) slices used by the table and group renderers. v4 is
+// scoreProfileV4(score) read at the call site: when true, every item also
+// carries the contextual severity, role line, path ids and role on each of
+// those paths control/explain.go derives from paths
+// (control.ContextualSeverity, control.FindingLine, control.PathIDsFor,
+// control.RoleOnPath). Under v3 (v4 false) these
+// fields stay at their zero value and the rest of this function is
+// unchanged, so a v3 run renders byte-identical to before this.
+//
+// sit is the run's situation (result.Situation), read only for its job
+// facts' Inert reason (control.JobSituation.Inert, MarkInert): a finding
+// naming a job that cannot run at all carries why right onto the item.
+// nil (no situation, or a job-less finding) leaves Inert empty.
+func findingsToItems(findings []opaengine.Finding, paths []control.AttackPath, v4 bool, defaultBranch string, sit *control.Situation) ([]control.ErrorCode, []detailedFinding) {
 	codes := make([]control.ErrorCode, 0, len(findings))
 	items := make([]detailedFinding, 0, len(findings))
 	for _, f := range findings {
 		code := control.ErrorCode(f.Code)
 		codes = append(codes, code)
-		items = append(items, detailedFinding{
+		item := detailedFinding{
 			Code:        code,
 			Message:     f.Message,
 			DocURL:      code.DocURL(),
 			Location:    formatFindingLocation(f),
+			Job:         f.Job,
+			File:        f.File,
 			DetailLines: detailLinesFromFinding(f),
-		})
+			Dismissed:   f.Dismissed,
+			Inert:       inertReasonFor(sit, f.Job),
+		}
+		item.GateNote, _ = f.Data["gateNote"].(string)
+		item.EventPolicyNote, _ = f.Data["eventPolicyNote"].(string)
+		if v4 {
+			item.ContextualSeverity = string(control.ContextualSeverity(f, paths, defaultBranch))
+			item.Role = control.FindingLine(f, paths)
+			item.PathIDs = control.PathIDsFor(f, paths)
+			for _, p := range paths {
+				if !slices.Contains(item.PathIDs, p.ID) {
+					continue
+				}
+				if item.RoleOnPath == nil {
+					item.RoleOnPath = map[string]string{}
+				}
+				item.RoleOnPath[p.ID] = control.RoleOnPath(f, p)
+			}
+		}
+		items = append(items, item)
 	}
 	return codes, items
+}
+
+// inertReasonFor looks up job's Inert reason in sit, "" when sit is nil,
+// job is empty (a job-less finding) or the job carries no reason (it can
+// run, or the situation never heard of it).
+func inertReasonFor(sit *control.Situation, job string) string {
+	if sit == nil || job == "" {
+		return ""
+	}
+	return sit.Jobs[job].Inert
 }
 
 // scoreBreakdownWidths are inner text widths (padding applied after; borders use w+2 dashes per column).
@@ -1715,7 +2093,7 @@ func printScoreBreakdown(score *control.PlumberScoreResult) {
 		colorGreen, colorReset, colorDim, colorReset,
 		colorGreenBright, colorReset, colorDim, colorReset,
 		colorYellow, colorReset, colorDim, colorReset,
-		"\033[38;5;208m", colorReset, colorDim, colorReset,
+		colorOrange, colorReset, colorDim, colorReset,
 		colorRed, colorReset)
 	fmt.Println()
 }
@@ -1778,39 +2156,96 @@ func printNoControlsSummary() {
 	fmt.Println()
 }
 
+// printScoreWithheld prints the "Plumber Score" section when no grade can
+// be shown: a rule, the muted section title, the headline in the fail
+// style and a muted hint on what to do next, framed by blank lines.
+func printScoreWithheld(headline, hint string) {
+	sep := styleRule.Render(strings.Repeat("─", hrWidth))
+	fmt.Println()
+	fmt.Println(" " + sep)
+	fmt.Println(" " + styleMuted.Render("Plumber Score"))
+	fmt.Println()
+	fmt.Printf(" %s\n", styleFail.Render(headline))
+	fmt.Printf(" %s\n", styleMuted.Render(hint))
+	fmt.Println()
+	fmt.Println(" " + sep)
+	fmt.Println()
+}
+
+// scoreWithheld reports whether the run shows no score at all: score mode
+// is off (--no-controls), collection degraded, or nothing was evaluated
+// (a nil score). It is the banner's one condition, and every block that
+// states the score in other words (the scoring-v4 Situation, attack paths
+// and Points) reads it too, so none of them can show what the banner
+// withholds.
+func scoreWithheld(score *control.PlumberScoreResult, scoreMode, degraded bool) bool {
+	return !scoreMode || degraded || score == nil
+}
+
 func printSummaryScoreBanner(score *control.PlumberScoreResult, scoreMode, degraded bool) {
-	if score == nil || !scoreMode {
+	if scoreWithheld(score, scoreMode, degraded) {
+		printScoreWithheldNotice(scoreMode, degraded)
+		return
+	}
+	printScoreBadge(score)
+}
+
+// printScoreWithheldNotice says why printSummaryScoreBanner shows no score:
+// nothing under --no-controls (the header already says so), the degraded
+// notice, or the nothing-evaluated one.
+func printScoreWithheldNotice(scoreMode, degraded bool) {
+	if !scoreMode {
 		return
 	}
 
 	// When data collection was degraded the score ran on incomplete data, so
 	// the letter grade would be meaningless (an empty pipeline reads as a clean
 	// A). Withhold the badge and say so plainly (#220).
+	//
+	// Checked before the generic nil-score case below, and not because a
+	// degraded run has a nil score: a content control that reports a
+	// finding still fails (StatusFor returns StatusFailed on findingCount
+	// alone, before it ever looks at the degraded reasons), so
+	// EvaluatedControlCount, and the score with it, can be nonzero on a
+	// degraded run. The ordering matters anyway, because degraded has its
+	// own accurate wording ("collection failed"), not the generic "nothing
+	// was checked" one below (review finding 6c38fbc735473281, platform
+	// decision row 45).
 	if degraded {
-		sep := styleRule.Render(strings.Repeat("─", hrWidth))
-		fmt.Println()
-		fmt.Println(" " + sep)
-		fmt.Println(" " + styleMuted.Render("Plumber Score"))
-		fmt.Println()
-		fmt.Printf(" %s\n", styleFail.Render("Score withheld — analysis ran on incomplete data"))
-		fmt.Printf(" %s\n", styleMuted.Render("Resolve the data-collection warnings above, then re-run for a grade."))
-		fmt.Println()
-		fmt.Println(" " + sep)
-		fmt.Println()
+		printScoreWithheld(
+			"Score withheld — analysis ran on incomplete data",
+			"Resolve the data-collection warnings above, then re-run for a grade.",
+		)
 		return
 	}
 
+	// A nil score here is never the --no-controls case (scoreMode is false
+	// then, caught above) and never the degraded case (caught above): it
+	// means score mode was on, collection was not degraded, but nothing was
+	// actually evaluated, e.g. every enabled control turned out
+	// config_required. Zero findings over that empty set would otherwise
+	// deduction-score a perfect 100/A, which reads as a clean pass rather
+	// than as nothing having been checked. Say so in the same withheld
+	// wording family as the degraded case above (platform decision row 45).
+	printScoreWithheld(
+		"Score withheld: no control was evaluated",
+		"Nothing was checked, so this run makes no claim about the pipeline.",
+	)
+}
+
+// printScoreBadge prints the shown score: the block-letter badge, the
+// points, the bar and the severity chips.
+func printScoreBadge(score *control.PlumberScoreResult) {
 	letterColor := scoreLetterLipglossColor(score.Score)
 
-	// Block-letter ASCII badge — six lines tall, matches the project
-	// banner lettering style.
-	badge := scoreLetterAsciiArt(score.Score)
+	// Block-letter badge, six lines tall, the banner's lettering.
+	badge := scoreLetterASCIIArt(score.Score)
 
 	letterStyle := lipgloss.NewStyle().Foreground(letterColor).Bold(true)
 	pointsLine := letterStyle.Render(fmt.Sprintf("%.0f / 100 pts", score.FinalPoints))
 	bar := scoreBar(score.FinalPoints, 28)
 	meaning := ""
-	if m := control.ScoreLetterMeaning(score.Score); m != "" {
+	if m := control.ScoreLetterMeaningFor(score.ProfileID, score.Score, score.CriticalPaths); m != "" {
 		meaning = styleMuted.Render(m)
 	}
 	chips := fmt.Sprintf("%s   %s   %s   %s",
@@ -1845,10 +2280,16 @@ func printSummaryScoreBanner(score *control.PlumberScoreResult, scoreMode, degra
 	fmt.Println(indentBlock(body, " "))
 
 	if score.CriticalMalusApplied {
+		// Under scoring-v4 the cap follows a Critical attack path, not a
+		// Critical issue, so the line says so; v3 keeps its wording.
+		remains := "any Critical remains"
+		if score.ProfileID == control.PlumberScoreProfileIDV4 {
+			remains = "a Critical attack path remains"
+		}
 		fmt.Println()
 		fmt.Printf(" %s  %s\n",
 			styleFail.Render("▲ Critical malus applied"),
-			styleMuted.Render(fmt.Sprintf("(final points capped at %.0f while any Critical remains)", score.CriticalMalusMax)))
+			styleMuted.Render(fmt.Sprintf("(final points capped at %.0f while %s)", score.CriticalMalusMax, remains)))
 	}
 
 	fmt.Println()
@@ -1888,7 +2329,7 @@ func printIssuesTable(controls []controlSummary) {
 
 	fmt.Printf(fmtIndentLine, styleTitle.Render("Controls"))
 	if len(rows) == 0 {
-		fmt.Printf(fmtIndentLine, styleDim.Render("(none with open issues)"))
+		fmt.Printf(fmtIndentLine, styleDim.Render("(none with findings)"))
 		return
 	}
 

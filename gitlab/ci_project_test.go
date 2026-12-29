@@ -25,7 +25,7 @@ func TestProjectFromCIEnvironment_MapsThePredefinedVariables(t *testing.T) {
 	if !ok {
 		t.Fatal("a complete CI environment for the analyzed project must be accepted")
 	}
-	if p.IdOnPlatform != 42 || p.Path != "grp/proj" || p.Name != "proj" ||
+	if p.IDOnPlatform != 42 || p.Path != "grp/proj" || p.Name != "proj" ||
 		p.DefaultBranch != "main" || p.LatestHeadCommitSha != "abc123def" {
 		t.Fatalf("identity mapping mismatch: %+v", p)
 	}
@@ -76,6 +76,33 @@ func TestProjectFromCIEnvironment_RefusalBranches(t *testing.T) {
 				t.Fatal("an environment that cannot answer completely must be refused, never a partial identity")
 			}
 		})
+	}
+}
+
+// ProjectFromCIEnvironment reads visibility from $CI_PROJECT_VISIBILITY,
+// GitLab's predefined variable for public/internal/private. Absent, it
+// comes back empty, and NormalizeVisibility turns that into unknown.
+func TestProjectFromCIEnvironment_Visibility(t *testing.T) {
+	ciJobEnv(t)
+	t.Setenv("CI_PROJECT_VISIBILITY", "internal")
+	p, ok := ProjectFromCIEnvironment("grp/proj", "")
+	if !ok {
+		t.Fatal("a complete CI environment for the analyzed project must be accepted")
+	}
+	if p.Visibility != "internal" {
+		t.Fatalf("Visibility = %q, want %q", p.Visibility, "internal")
+	}
+}
+
+func TestProjectFromCIEnvironment_VisibilityAbsent(t *testing.T) {
+	ciJobEnv(t)
+	t.Setenv("CI_PROJECT_VISIBILITY", "")
+	p, ok := ProjectFromCIEnvironment("grp/proj", "")
+	if !ok {
+		t.Fatal("a complete CI environment for the analyzed project must be accepted")
+	}
+	if p.Visibility != "" {
+		t.Fatalf("Visibility = %q, want empty", p.Visibility)
 	}
 }
 

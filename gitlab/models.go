@@ -68,20 +68,20 @@ func (il *IncludeList) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	return nil
 }
 
-// Data of a GitLab group
+// Group is the data of a GitLab group.
 type Group struct {
-	IdOnPlatform      int       `json:"idOnPlatform" validate:"required,number"`
-	GroupIdOnPlatform int       `json:"groupIdOnPlatform" validate:"number"`
+	IDOnPlatform      int       `json:"idOnPlatform" validate:"required,number"`
+	GroupIDOnPlatform int       `json:"groupIdOnPlatform" validate:"number"`
 	Path              string    `json:"path" validate:"required,max=300"`
 	Name              string    `json:"name" validate:"required,max=300"`
 	Visibility        string    `json:"visibility" validate:"required,max=50"`
 	CreatedAt         time.Time `json:"createdAt"`
 }
 
-// Data of a GitLab project
+// Project is the data of a GitLab project.
 type Project struct {
-	IdOnPlatform        int       `json:"idOnPlatform" validate:"required,number"`
-	GroupIdOnPlatform   int       `json:"groupIdOnPlatform" validate:"required,number"`
+	IDOnPlatform        int       `json:"idOnPlatform" validate:"required,number"`
+	GroupIDOnPlatform   int       `json:"groupIdOnPlatform" validate:"required,number"`
 	Path                string    `json:"path" validate:"required,max=300"`
 	Name                string    `json:"name" validate:"required,max=300"`
 	Visibility          string    `json:"visibility" validate:"required,max=50"`
@@ -96,6 +96,14 @@ type Project struct {
 	Languages                 []ProjectLanguage `json:"languages"`
 	CreatedAt                 time.Time         `json:"createdAt" validate:"required"`
 
+	// ContainerRegistryImagePrefix is the image prefix GitLab reports for
+	// the project's container registry (e.g.
+	// "registry.gitlab.com/group/project"). Its host is the registry the
+	// project's GitLab Function OCI references are trusted on
+	// (functionMustComeFromAuthorizedSources). Empty when the registry is
+	// disabled or the project did not come from the API.
+	ContainerRegistryImagePrefix string `json:"containerRegistryImagePrefix"`
+
 	// The merge-request settings mergeRequestSettingsMustBeCompliant
 	// (ISSUE-506) compares against. They come from the same
 	// Projects.GetProject response as everything above, so carrying them
@@ -106,6 +114,9 @@ type Project struct {
 	// (#368 ask 4). MergeMethod and SquashOption are GitLab typed strings
 	// upstream; they are plain strings here because nothing in this repo
 	// compares them as anything else.
+	//
+	// The two merge gates after RemoveSourceBranchAfterMerge are part of this
+	// same host-facing set, for the same reason.
 	MergeMethod                     string `json:"mergeMethod"`
 	SquashOption                    string `json:"squashOption"`
 	MergePipelinesEnabled           bool   `json:"mergePipelinesEnabled"`
@@ -114,6 +125,13 @@ type Project struct {
 	ResolveOutdatedDiffDiscussions  bool   `json:"resolveOutdatedDiffDiscussions"`
 	PrintingMergeRequestLinkEnabled bool   `json:"printingMergeRequestLinkEnabled"`
 	RemoveSourceBranchAfterMerge    bool   `json:"removeSourceBranchAfterMerge"`
+	// PipelinesMustSucceed is GitLab's only_allow_merge_if_pipeline_succeeds
+	// ("Pipelines must succeed" on the merge request settings page).
+	PipelinesMustSucceed bool `json:"pipelinesMustSucceed"`
+	// AllThreadsMustBeResolved is GitLab's
+	// only_allow_merge_if_all_discussions_are_resolved ("All threads must be
+	// resolved" on the merge request settings page).
+	AllThreadsMustBeResolved bool `json:"allThreadsMustBeResolved"`
 }
 
 // ProjectLanguage represents a programming language used in a project
@@ -122,7 +140,7 @@ type ProjectLanguage struct {
 	Share float64 `json:"share"`
 }
 
-// Data of a GitLab branch
+// Branch is the data of a GitLab branch.
 type Branch struct {
 	Name string `json:"name"`
 }
@@ -143,7 +161,7 @@ type BranchProtectionAccessLevel struct {
 }
 
 type SecurityPolicyProject struct {
-	Id       int    `json:"id"`
+	ID       int    `json:"id"`
 	Name     string `json:"name"`
 	FullPath string `json:"fullPath"`
 }
@@ -160,7 +178,7 @@ type IncludeOrigin struct {
 	Ref string `json:"ref"`
 }
 
-// Data of Gitlab projects and groups variables
+// CICDVariable is a project or group CI/CD variable.
 type CICDVariable struct {
 	Name        string `json:"name"`
 	Type        string `json:"type"`
@@ -216,7 +234,7 @@ type CICDVariableConf struct {
 	Masked      bool   `json:"masked"`
 }
 
-// GitLab CI Configuration
+// GitlabCIConf is a GitLab CI configuration file as parsed.
 type GitlabCIConf struct {
 	Image           interface{}            `yaml:"image,omitempty"`
 	GlobalVariables map[string]interface{} `yaml:"variables,omitempty"`
@@ -240,6 +258,7 @@ type GitlabJob struct {
 	Stage        string                 `yaml:"stage,omitempty"`
 	Image        interface{}            `yaml:"image,omitempty"`
 	Services     interface{}            `yaml:"services,omitempty"` // Can be both a list of string or a list of Serive
+	Tags         interface{}            `yaml:"tags,omitempty"`     // Runner tags: a list of strings, occasionally authored as a bare string
 	Only         interface{}            `yaml:"only,omitempty"`
 	Except       interface{}            `yaml:"except,omitempty"`
 	Variables    map[string]interface{} `yaml:"variables,omitempty"`
@@ -252,6 +271,14 @@ type GitlabJob struct {
 	When         interface{}            `yaml:"when,omitempty"`
 	AllowFailure interface{}            `yaml:"allow_failure,omitempty"`
 	Extends      interface{}            `yaml:"extends,omitempty"`
+	Inherit      interface{}            `yaml:"inherit,omitempty"`
+	// Run holds the `run:` keyword (docs.gitlab.com/ci/functions), an
+	// alternative to `script:` where each step invokes a GitLab
+	// Function via `func:` (or the deprecated `step:` alias).
+	Run interface{} `yaml:"run,omitempty"`
+	// Parallel holds the `parallel:` keyword: a job count, or `matrix:`, the
+	// variables each parallel job runs with (runnerMatrix reads it).
+	Parallel interface{} `yaml:"parallel,omitempty"`
 }
 
 type Image struct {
@@ -351,4 +378,40 @@ type CIConfVariable struct {
 
 type CIConfDefault struct {
 	Image interface{} `yaml:"image,omitempty"`
+	// Cache is the default cache every job that declares none of its own
+	// runs with (enrichFromMergedConf applies it).
+	Cache interface{} `yaml:"cache,omitempty"`
+	// Tags are the default runner tags every job that declares none of its
+	// own runs with (jobTags applies them).
+	Tags interface{} `yaml:"tags,omitempty"`
+	// Other holds the rest of the block (`id_tokens`, `services`, `retry`,
+	// ...), keyed by keyword, so the multi-document merge keeps every
+	// keyword without a typed field for each.
+	Other map[string]interface{} `yaml:",inline"`
+}
+
+// mergeFrom fills each keyword d does not set yet with other's: the
+// multi-document merge's first-document-wins rule, applied keyword by
+// keyword. It never compares the struct with ==: Image, Cache and Tags are
+// interfaces that can hold a map, and == on an interface holding a map
+// panics.
+func (d *CIConfDefault) mergeFrom(other CIConfDefault) {
+	if d.Image == nil {
+		d.Image = other.Image
+	}
+	if d.Cache == nil {
+		d.Cache = other.Cache
+	}
+	if d.Tags == nil {
+		d.Tags = other.Tags
+	}
+	for k, v := range other.Other {
+		if _, set := d.Other[k]; set {
+			continue
+		}
+		if d.Other == nil {
+			d.Other = map[string]interface{}{}
+		}
+		d.Other[k] = v
+	}
 }

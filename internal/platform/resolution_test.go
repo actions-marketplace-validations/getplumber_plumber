@@ -241,6 +241,153 @@ func TestResolveRunConfig_InvalidMergeIsReportedAsResolved(t *testing.T) {
 	}
 }
 
+// TestResolveRunConfig_InvalidMergeCarriesTheHostsErrors: the git host's
+// own sentences about an INVALID merge travel with the resolution, so the
+// run can show the user WHY instead of a generic line (customer report
+// 2026-11-05: "the git host reported this CI configuration as invalid" with
+// no reason, where GitLab had said which include the token cannot read).
+func TestResolveRunConfig_InvalidMergeCarriesTheHostsErrors(t *testing.T) {
+	f := &fakeResolver{result: &ResolvedConfig{MergedYaml: "", ResolvedSha: "s", Valid: false, Source: "resolved",
+		CiErrors: []string{"Project `dep/library/ci` not found or access denied!"}}}
+	snap := snapWith(t, "b: 2\n", "aaa", "1", "s0", "main")
+	got := resolveRunConfigSync(f, snap, "grp/proj", "s", "bbb", "")
+	if got.Valid {
+		t.Fatal("Valid must carry the host's INVALID verdict through")
+	}
+	if len(got.CiErrors) != 1 || got.CiErrors[0] != "Project `dep/library/ci` not found or access denied!" {
+		t.Fatalf("the host's errors must travel with the resolution, got %v", got.CiErrors)
+	}
+}
+
+// TestResolveRunConfig_ServedIncludesTravelWithTheirConfig pins the
+// attribution half of the resolve response.
+//
+// The endpoint has served an "includes" array (the same per-entry shape as
+// snapshot.data.includes) since 2026-08-27, and the CLI dropped it on the
+// floor: ResolvedConfig had no field for it, so every resolve-sourced run
+// reported include_attribution_unavailable even though branch-accurate
+// attribution had just been handed to it. A resolve-sourced run is the
+// NORMAL shape of a CI job with no digest, so the three include controls
+// abstained on every one of them.
+//
+// The attribution stays paired with the document it describes: a response
+// that serves none leaves attribution unavailable rather than borrowing the
+// snapshot's, which describes the anchor.
+func TestResolveRunConfig_ServedIncludesTravelWithTheirConfig(t *testing.T) {
+	const served = `{"location":"gitlab.com/c/branch@2.0.0","type":"component"}`
+	snap := snapWith(t, "b: 2\n", "aaa", "1", "s0", "main")
+	snap.Data.Includes = []json.RawMessage{json.RawMessage(`{"location":"gitlab.com/c/anchor@1.0.0","type":"component"}`)}
+
+	t.Run("a served list is carried onto the resolution", func(t *testing.T) {
+		f := &fakeResolver{result: &ResolvedConfig{
+			MergedYaml: "a: 1\n", ResolvedSha: "s", Valid: true, Source: "resolved",
+			Includes: []json.RawMessage{json.RawMessage(served)},
+		}}
+
+		got := resolveRunConfigSync(f, snap, "grp/proj", "s", "bbb", "")
+
+		if len(got.Includes) != 1 {
+			t.Fatalf("want the served include carried, got %d", len(got.Includes))
+		}
+		if !bytesContain(got.Includes[0], "gitlab.com/c/branch@2.0.0") {
+			t.Fatalf("the resolution must carry the RESOLVED config's include, got %s", got.Includes[0])
+		}
+
+		rc := &RunContext{Context: &ProjectContext{Snapshot: snap}, Config: got}
+		inc, ok := rc.Includes()
+		if !ok || len(inc) != 1 || !bytesContain(inc[0], "gitlab.com/c/branch@2.0.0") {
+			t.Fatalf("Includes() = (%v, %v), want the resolve endpoint's own list", inc, ok)
+		}
+		if !rc.ConfigAndIncludesAgree() {
+			t.Error("the served attribution describes the config in use, so it agrees with it")
+		}
+		if rc.ConfigIsSnapshot() {
+			t.Error("a resolve-sourced config is not the snapshot's own document")
+		}
+	})
+
+	// A served EMPTY list is a real, complete answer (this branch's config
+	// has zero includes) and must not read the same as "nothing served".
+	// Before this fix, RunContext.Includes and ConfigAndIncludesAgree keyed
+	// on len(...) == 0, which collapsed "served empty" into "not served"
+	// and left this branch's include controls abstaining forever.
+	t.Run("a served EMPTY list is complete attribution, not unavailable", func(t *testing.T) {
+		f := &fakeResolver{result: &ResolvedConfig{
+			MergedYaml: "a: 1\n", ResolvedSha: "s", Valid: true, Source: "resolved",
+			Includes: []json.RawMessage{},
+		}}
+
+		got := resolveRunConfigSync(f, snap, "grp/proj", "s", "bbb", "")
+		if got.Includes == nil {
+			t.Fatal("ConfigResolution.Includes must stay non-nil for a served-empty response")
+		}
+
+		rc := &RunContext{Context: &ProjectContext{Snapshot: snap}, Config: got}
+		inc, ok := rc.Includes()
+		if !ok {
+			t.Fatalf("Includes() ok = false, want true: the resolve endpoint served the key, zero entries included")
+		}
+		if inc == nil {
+			t.Fatal("Includes() returned a nil list for a served-empty response, want non-nil empty")
+		}
+		if len(inc) != 0 {
+			t.Fatalf("want zero entries, got %d", len(inc))
+		}
+		if !rc.ConfigAndIncludesAgree() {
+			t.Error("a served empty list agrees with the config in use: zero includes is a complete answer")
+		}
+	})
+
+	t.Run("no served list leaves attribution unavailable", func(t *testing.T) {
+		f := &fakeResolver{result: &ResolvedConfig{MergedYaml: "a: 1\n", ResolvedSha: "s", Valid: true, Source: "resolved"}}
+
+		got := resolveRunConfigSync(f, snap, "grp/proj", "s", "bbb", "")
+
+		rc := &RunContext{Context: &ProjectContext{Snapshot: snap}, Config: got}
+		if inc, ok := rc.Includes(); ok || inc != nil {
+			t.Fatalf("Includes() = (%v, %v), want none: the snapshot's list describes the anchor, not this branch", inc, ok)
+		}
+		if rc.ConfigAndIncludesAgree() {
+			t.Error("with nothing served there is no attribution for the config in use")
+		}
+	})
+
+	t.Run("a snapshot-sourced config keeps the snapshot's own list", func(t *testing.T) {
+		f := &fakeResolver{}
+
+		got := resolveRunConfigSync(f, snap, "grp/proj", "s0", "aaa", "")
+
+		rc := &RunContext{Context: &ProjectContext{Snapshot: snap}, Config: got}
+		inc, ok := rc.Includes()
+		if !ok || len(inc) != 1 || !bytesContain(inc[0], "gitlab.com/c/anchor@1.0.0") {
+			t.Fatalf("Includes() = (%v, %v), want the snapshot's own list", inc, ok)
+		}
+		if !rc.ConfigIsSnapshot() {
+			t.Error("a digest match evaluates the snapshot's own document")
+		}
+	})
+
+	t.Run("a snapshot served an empty list is complete attribution too", func(t *testing.T) {
+		emptySnap := snapWith(t, "b: 2\n", "aaa", "1", "s0", "main")
+		emptySnap.Data.Includes = []json.RawMessage{}
+		f := &fakeResolver{}
+
+		got := resolveRunConfigSync(f, emptySnap, "grp/proj", "s0", "aaa", "")
+
+		rc := &RunContext{Context: &ProjectContext{Snapshot: emptySnap}, Config: got}
+		inc, ok := rc.Includes()
+		if !ok {
+			t.Fatal("Includes() ok = false, want true: the snapshot served the key, zero entries included")
+		}
+		if inc == nil || len(inc) != 0 {
+			t.Fatalf("want a non-nil empty list, got %#v", inc)
+		}
+		if !rc.ConfigAndIncludesAgree() {
+			t.Error("a served empty list agrees with the snapshot's own document: zero includes is a complete answer")
+		}
+	})
+}
+
 // TestResolveRunConfig_CacheHitShaMayDiffer pins that a cache hit's
 // resolved_sha is recorded as-is. Asserting equality with the requested sha
 // would reject every legitimate cache hit.

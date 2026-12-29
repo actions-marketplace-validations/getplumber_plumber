@@ -17,7 +17,7 @@ version: "2.0"
 gitlab:
   controls:
     # ===========================================
-    # Container images must not use forbidden tags
+    # Container images must not use forbidden reference
     # ===========================================
     # Detects CI/CD jobs using Docker images with forbidden tags.
     # Forbidden tags (like 'latest') can point to different images over time,
@@ -192,6 +192,34 @@ gitlab:
       # Minimum access level required to push (0=No one, 30=Developer, 40=Maintainer)
       minPushAccessLevel: 40
     # ===========================================
+    # Tag must be protected
+    # ===========================================
+    # Checks that tags are protected, so nobody with push access can move,
+    # delete or create a release tag (Settings > Repository > Protected
+    # tags). A protected tag already blocks updates and deletions; creation
+    # must be limited to Maintainers or a narrower set.
+    #
+    # By default (no namePatterns) every tag must be covered by one
+    # protected tag `*`, the recommended setup. List patterns to check
+    # those instead, each on its own.
+    #
+    # Only checked once the project has a tag or a job runs on tags, so
+    # projects that never tag stay quiet. A job that runs on tag pipelines
+    # (only: tags, or a rule on $CI_COMMIT_TAG) raises the finding to
+    # critical.
+    #
+    # Needs a token with read_api to list protected tags and tags; without
+    # one the control reports "not evaluated", never a false positive. Not
+    # evaluated in platform mode yet (the snapshot has no tag lane).
+    tagMustBeProtected:
+      # Set to false to disable this control
+      enabled: true
+      # Tag name patterns that must be protected (supports wildcards).
+      # Empty: a protected tag `*` must cover all tags.
+      namePatterns: []
+      # Also require tag creation to be restricted
+      requireCreationRestricted: true
+    # ===========================================
     # MR approval rules must require a minimum number of approvals
     # ===========================================
     # Flags approval rules covering all protected branches that require fewer
@@ -235,6 +263,7 @@ gitlab:
     # rebase_merge; squashOption is one of never, always, default_on,
     # default_off. mergePipelinesEnabled and mergeTrainsEnabled are GitLab
     # Premium/Ultimate (always false on Free, so drop them there).
+    # pipelinesMustSucceed and allThreadsMustBeResolved are the two merge checks of the same page.
     mergeRequestSettingsMustBeCompliant:
       enabled: false
       mergeMethod: ff                      # linear history, no merge commits
@@ -245,6 +274,23 @@ gitlab:
       resolveOutdatedDiffDiscussions: true # auto-resolve stale review threads
       printingMergeRequestLinkEnabled: true
       removeSourceBranchAfterMerge: true   # clean up the branch after merge
+      # pipelinesMustSucceed: true           # the "Pipelines must succeed" merge check
+      # allThreadsMustBeResolved: true       # the "All threads must be resolved" merge check
+    # ===========================================
+    # Jobs must run on authorized runners
+    # ===========================================
+    # Jobs that read secrets must ask for an authorized runner. Off for the
+    # self-scan: this repo runs on GitHub-hosted runners.
+    jobsMustRunOnAuthorizedRunners:
+      enabled: false
+    # ===========================================
+    # Number of project members must respect a quota
+    # ===========================================
+    # Per-role member bounds, all optional and inclusive. Reads members/all
+    # with the run's token; a CI job token cannot, so it reports not-evaluable
+    # in a plain pipeline run. Off for the self-scan: this repo is GitHub-hosted.
+    numberOfProjectMembersMustRespectQuota:
+      enabled: false
     # ===========================================
     # Project must have a security policy source
     # ===========================================
@@ -324,8 +370,9 @@ gitlab:
         # - dev
         # - develop
         # - staging
-      # When true, adds the project's default branch to forbidden versions
-      defaultBranchIsForbiddenVersion: false
+      # Adds the project's default branch to forbidden versions (defaults to true;
+      # set false to allow includes pinned to the default branch)
+      defaultBranchIsForbiddenVersion: true
     # ============================================================================
     # Pipeline must include component
     # ============================================================================
@@ -393,6 +440,70 @@ gitlab:
       enabled: false
       # required: templates/go/go AND templates/trivy/trivy AND templates/iso27001/iso27001
       requiredGroups: []
+    # ===========================================
+    # CI/CD components must come from authorized sources
+    # ===========================================
+    # Detects `include: component:` references that are not trusted.
+    # Components run arbitrary code with the job's full context
+    # (variables, secrets, CI_JOB_TOKEN) — the GitLab analogue of a
+    # GitHub Actions "pwn request".
+    #
+    # A source is trusted when it matches trustedComponents, OR lives
+    # under this project's own root namespace on the same GitLab
+    # instance (trustSameGroupComponents), OR is hosted on the same
+    # GitLab instance at all (trustSameInstanceComponents — on by
+    # default, ignored on gitlab.com), OR lives in GitLab's own curated namespaces on gitlab.com
+    # (trustGitlabOfficialComponents). The namespace and instance checks
+    # are derived dynamically from the pipeline at scan time, in CI or
+    # locally — no environment variables involved.
+    #
+    # Best practice: keep components scoped to your own project/group
+    componentMustComeFromAuthorizedSources:
+      # Set to false to disable this control
+      enabled: true
+      # Trust components under this project's own root namespace
+      trustSameGroupComponents: true
+      # Trust any component on the same GitLab instance, regardless of
+      # namespace. Ignored on gitlab.com: there it is always off, even when
+      # set to true, because every gitlab.com user shares that instance.
+      # Use trustedComponents or trustGitlabOfficialComponents instead.
+      trustSameInstanceComponents: true
+      # Trust GitLab's official components on gitlab.com:
+      # gitlab.com/components/* and gitlab.com/gitlab-org/*
+      trustGitlabOfficialComponents: true
+      # Additional trusted component source URLs and patterns (supports wildcards)
+      trustedComponents:
+        # Plumber's own CI/CD component ships trusted, like its container image above
+        - gitlab.com/getplumber/*
+    # ===========================================
+    # GitLab Functions must come from authorized sources
+    # ===========================================
+    # Detects `run:` step function references (the `func:` keyword, or
+    # the deprecated `step:` alias) that are not trusted. Functions run
+    # arbitrary code with the job's full context, the same supply-chain
+    # exposure as CI/CD components. Trust is evaluated the same way
+    # regardless of reference form — deprecated forms are not a free
+    # pass; deprecation is tracked separately (see the Deprecated stat
+    # in `plumber analyze` output) and doesn't affect this control.
+    #
+    # A reference is trusted when it matches trustedFunctions, OR its
+    # host matches the scanned GitLab instance (its web host, or the
+    # container registry host the GitLab API reports for the project)
+    # and its path after that host starts with this project's own root
+    # namespace (trustSameGroupFunctions). GitLab built-in functions
+    # (builtin://...) and local paths are always out of scope.
+    #
+    # Best practice: keep functions scoped to your own project/group
+    functionMustComeFromAuthorizedSources:
+      # Set to false to disable this control
+      enabled: true
+      # Trust functions under this project's own root namespace
+      trustSameGroupFunctions: true
+      # Additional trusted function source URLs and patterns (supports
+      # wildcards), e.g. registry.example.com/platform-team/*. The runner
+      # does not expand $VAR in a `func:` reference, so list literal hosts
+      # and paths.
+      trustedFunctions: []
     # ===========================================
     # Pipeline must not enable debug trace
     # ===========================================
@@ -616,6 +727,13 @@ gitlab:
 github:
   controls:
     # ===========================================
+    # Jobs must run on authorized runners
+    # ===========================================
+    # Jobs that read secrets must ask for an authorized runner. Off for the
+    # self-scan: this repo runs on GitHub-hosted runners.
+    jobsMustRunOnAuthorizedRunners:
+      enabled: false
+    # ===========================================
     # Actions must be pinned by commit SHA
     # ===========================================
     # Flags workflow steps whose `uses:` reference is not a 40-character
@@ -661,6 +779,7 @@ github:
       trustedGithubActions:
         - getplumber/plumber # Plumber's own GitHub Action
         - anthropics/claude-code-action # Claude PR review workflow (claude-pr-checks.yml)
+        - oven-sh/setup-bun # pulled in by anthropics/claude-code-action (nested reference surfaced by the resolution of composite actions)
         - docker/setup-qemu-action
         - docker/setup-buildx-action
         - docker/login-action
@@ -668,9 +787,10 @@ github:
         - docker/build-push-action
         - ossf/scorecard-action
         - anchore/scan-action
+        - golangci/golangci-lint-action # Lint job (ci.yml)
 
     # ===========================================
-    # Container images must not use forbidden tags
+    # Container images must not use forbidden reference
     # ===========================================
     # Same control as GitLab; values are GitHub-side. Pinning by digest
     # protects against tag-retag supply-chain attacks. The forbidden tag
@@ -809,7 +929,7 @@ github:
         enabled: true
 
     # ===========================================
-    # Workflow must not inject user input in scripts
+    # Workflows must not inject user input in scripts
     # ===========================================
     # Catches the canonical script-injection class: `${{ github.event.* }}`
     # / `${{ github.head_ref }}` / `${{ github.actor }}` interpolated
@@ -834,11 +954,12 @@ github:
       enabled: true
 
     # ===========================================
-    # Workflow must not use dangerous triggers
+    # Workflows must not use dangerous triggers
     # ===========================================
-    # Flags `pull_request_target` and `workflow_run` triggers, which
-    # run with the base repository's secrets while being influenceable
-    # by an unprivileged caller. Combined with any user-content
+    # Flags `workflow_run` and the other triggers that run with the base
+    # repository's secrets while being influenceable by an unprivileged
+    # caller (`pull_request_target` belongs to
+    # pullRequestTargetMustNotCheckoutHead). Combined with any user-content
     # checkout this becomes a direct exfiltration path (CVE-2025-30066).
     # Use the standard `pull_request` trigger unless secrets are
     # required.
@@ -846,7 +967,7 @@ github:
       enabled: true
 
     # ===========================================
-    # pull_request_target must not check out PR head
+    # pull_request_target workflows must not check out the PR head
     # ===========================================
     # Flags a workflow triggered by `pull_request_target` that checks
     # out the pull-request head (github.event.pull_request.head.sha or
@@ -880,6 +1001,15 @@ github:
       enabled: true
 
     # ===========================================
+    # Workflow files must be valid
+    # ===========================================
+    # A file under .github/workflows that cannot be parsed as a workflow
+    # (an undefined YAML anchor, a tab-indented block, a duplicate key)
+    # holds no job: GitHub refuses to run it.
+    workflowsMustBeValid:
+      enabled: true
+
+    # ===========================================
     # Branch must be protected (project governance)
     # ===========================================
     # The first project-governance control on the GitHub path. Every
@@ -901,6 +1031,31 @@ github:
         - dev
       allowForcePush: false
       codeOwnerApprovalRequired: false
+
+    # ===========================================
+    # Tag must be protected (project governance)
+    # ===========================================
+    # Reads the repository's tag rulesets (its own and the organization's)
+    # and its tags. Tags must be covered by active rulesets that restrict
+    # updates, deletions and creations.
+    #
+    # By default (no namePatterns) the rulesets must target All tags
+    # (~ALL) with no exclusion, the recommended setup. List patterns to
+    # check those instead, each on its own. Workflow tag triggers never add
+    # a pattern: they make the finding critical.
+    #
+    # Only checked once the repository has a tag or a workflow runs on
+    # tags, so repositories that never tag stay quiet.
+    #
+    # Needs only "Metadata: read" (every GITHUB_TOKEN has it): listing
+    # rulesets and tags needs no admin rights. Without access the control
+    # reports "not evaluated", never a false positive.
+    tagMustBeProtected:
+      enabled: true
+      # Tag name patterns that must be protected (supports wildcards).
+      # Empty: rulesets on All tags (~ALL) must cover every tag.
+      namePatterns: []
+      requireCreationRestricted: true
 
     # ============================================================================
     # Workflows must include required actions
@@ -1062,6 +1217,17 @@ github:
       enabled: true
 
     # ===========================================
+    # Workflow lockfile must list every reference
+    # ===========================================
+    # When .github/workflows/actions.lock lists a workflow under `workflows:`,
+    # the runner requires every remote action the workflow uses in that entry.
+    # A missing `uses:` of the workflow stops the whole run at startup; a
+    # missing action inside a `./` or `$/` composite of the repository fails
+    # that step when it runs. Reads the files only, no API call.
+    workflowLockfileMustListReferences:
+      enabled: true
+
+    # ===========================================
     # Actions must not carry known CVEs
     # ===========================================
     # Cross-references every `uses: owner/repo@ref` against the GitHub
@@ -1107,80 +1273,24 @@ github:
       enabled: true
 
     # ===========================================
-    # Release workflows must not restore an untrusted cache
+    # Untrusted triggers must not write the cache
     # ===========================================
-    # Flags a release/publish job that restores a build cache whose key
-    # is not scoped to the release ref. GitHub Actions caches are shared
-    # across branches with a permissive fallback, so a PR run on any
-    # feature branch can populate the same key a release job later
-    # restores, injecting compromised artefacts into the published
-    # output (the May 2026 TanStack vector). Weave github.ref_name /
-    # github.sha into the cache key, or disable caching on publish paths.
-    #
-    # The action / script inventories below are configurable: the built-in
-    # cache semantics (which setup-* actions cache by default vs on opt-in)
-    # stay in code, but WHICH actions publish, WHICH extra actions restore a
-    # cache, and WHICH shell commands mean "publish" are org-specific. Extend
-    # them for your own tooling instead of waiting for a plumber release.
-    releaseWorkflowsMustNotRestoreUntrustedCache:
+    # Flags a job granted cache write (cache-mode: write or write-only) on an
+    # event GitHub restricts to read-only cache access. GitHub isolates caches
+    # by ref, and only push, workflow_dispatch, repository_dispatch, delete,
+    # registry_package, page_build and schedule runs can write the default
+    # branch's caches; other events on the default branch (pull_request_target,
+    # issue_comment, workflow_run...) only read them. An explicit cache-mode:
+    # write lifts that: code in such a run can poison the caches every
+    # default-branch run restores. Set cache-mode: read on those jobs.
+    untrustedTriggersMustNotWriteCache:
       enabled: true
-      # Actions that publish/release artifacts (a job running one restores
-      # into a published build). Add your org's own publish actions.
-      publishActions:
-        - pypa/gh-action-pypi-publish
-        - JS-DevTools/npm-publish
-        - gradle/publish-plugin
-        - softprops/action-gh-release
-        - ncipollo/release-action
-        - goreleaser/goreleaser-action
-        - crazy-max/ghaction-docker-buildx
-        - changesets/action
-      # Full inventory of cache-restoring actions AND their per-action
-      # semantics (the rego hardcodes none of this). mode:
-      #   always  — restores whenever present (actions/cache, rust-cache)
-      #   default — restores unless disableInput holds disableValue
-      #   opt-in  — restores only when enableInput names a package manager
-      #             (enableContains further requires that substring in the
-      #             value, e.g. build-push-action only caches via GHA when
-      #             cache-from mentions type=gha)
-      # Add your org's own cache actions with the matching mode.
-      cacheActions:
-        - {action: actions/cache, mode: always}
-        - {action: actions/cache/restore, mode: always}
-        - {action: Swatinem/rust-cache, mode: always}
-        - {action: actions/setup-go, mode: default, disableInput: cache, disableValue: false}
-        - {action: gradle/actions/setup-gradle, mode: default, disableInput: cache-disabled, disableValue: true}
-        - {action: actions/setup-node, mode: opt-in, enableInput: cache}
-        - {action: actions/setup-python, mode: opt-in, enableInput: cache}
-        - {action: actions/setup-java, mode: opt-in, enableInput: cache}
-        - {action: pnpm/action-setup, mode: opt-in, enableInput: cache}
-        - {action: docker/build-push-action, mode: opt-in, enableInput: cache-from, enableContains: type=gha}
-      # Shell commands (regex) that mark a job as release intent even under a
-      # plain push/tag trigger with no publish action.
-      publishScriptPatterns:
-        - '(?i)(npm|pnpm|yarn|bun)\s+publish'
-        - '(?i)cargo\s+publish'
-        - '(?i)twine\s+upload'
-        - '(?i)poetry\s+publish'
-        - '(?i)gh\s+release\s+create'
-        - '(?i)goreleaser\s+release'
-        - '(?i)semantic-release'
-        - '(?i)gradlew?\b[^\n]*\bpublish'
-        - '(?i)\bmvnw?\b[^\n]*\bdeploy\b'
-        - '(?i)dotnet\s+nuget\s+push'
-        - '(?i)gem\s+push'
-        - '(?i)docker\s+push'
-      # Verification-only forms that veto a publish-script match on the same
-      # run block — they never publish anything.
-      publishScriptExcludePatterns:
-        - '(?i)--dry-run'
-        - '(?i)publishToMavenLocal'
-      # Jobs to exempt from this control (glob on `<workflow-file>/<job-id>`).
-      # The escape hatch for release jobs you have reviewed and accepted —
-      # e.g. a lint job that caches but ships nothing.
-      allowedJobs: []
-        # - '*/lint'
-        # - 'release-docs/*'
+      # Accepted risk: exempted workflows and jobs are skipped by the check
+      # and listed in the output.
+      # Workflow file names (globs), e.g. 'triage.yml'.
+      exemptWorkflows: []
+      # Jobs as '<workflow>/<job>' (globs), e.g. 'triage/label'.
+      exemptJobs: []
 
     # ===========================================
     # Pipeline must not enable debug trace
@@ -1217,3 +1327,100 @@ github:
         - ACTIONS_STEP_DEBUG
         - ACTIONS_RUNNER_DEBUG
 
+# ============================================================================
+# mise (mise-en-place)
+# ============================================================================
+# Top level, like gitlab and github: mise does not depend on the provider,
+# the same block applies to a GitHub or a GitLab repository. It drives the
+# mise-en-place control. Remove the block, or set
+# `enabled: false`, and nothing is scanned or reported. A check whose
+# block (lockfile, versions, sources, tasks) is absent does not run.
+#
+# The files are read from the local checkout. A run without one (a remote
+# --project run) reports the control as not evaluated.
+#
+# Best practice: commit mise.lock with a checksum for every download, and
+# install with `mise install --locked` in CI.
+mise:
+  # Set to false to disable every mise check
+  enabled: true
+  # Set to true to report a repository that commits no mise config
+  # (ISSUE-1010). A .tool-versions file alone does not count.
+  required: false
+  # Every mise config that declares tools has its lockfile committed
+  # (mise.toml -> mise.lock, mise.<env>.toml -> mise.<env>.lock), every tool
+  # request has a matching lock entry, and every locked download carries a
+  # checksum. A request Plumber cannot read statically (a template) or a
+  # format 0 lockfile is reported as not locked. A mise file that cannot
+  # be read or parsed stops the run with an error listing every such
+  # file.
+  lockfile:
+    enabled: true
+    requireChecksums: true
+    # Backends whose locked downloads must record a provenance
+    # (SLSA, cosign, minisign, GitHub attestations), globs allowed.
+    # requireProvenance: ["aqua:*"]
+    # Provenance kinds a locked download may record; any other kind is
+    # reported. Defaults to every kind mise records.
+    # trustedProvenance: [slsa, github-attestations, cosign, minisign]
+    # Platforms every tool that locks downloads must lock.
+    # requiredPlatforms: [linux-x64, linux-arm64]
+    # Oldest accepted lockfile_version.
+    # minimumLockfileVersion: 1
+  # No tool request in a mise config uses a forbidden version (globs).
+  # The request as written is what people review: with `latest`, the
+  # lockfile pins a version, but `mise lock --bump` or `mise upgrade` moves
+  # it with no change in mise.toml (ISSUE-1011). A request Plumber cannot
+  # read statically (a template) is ISSUE-1012. A bare major such as "24" is
+  # not caught by this list. "ref:*" is left out: a ref pinned to a commit
+  # SHA cannot move. Add it to forbid every git ref.
+  versions:
+    enabled: true
+    forbiddenVersions:
+      - latest
+      - lts
+      - "lts/*"
+      - "lts-*"
+      - stable
+      - nightly
+      - beta
+      - "branch:*"
+      - "path:*"
+      - system
+      - "sub-*"
+      - "prefix:*"
+  # Where tools are fetched from. Off by default: write the block to turn
+  # it on. Globs allowed in every list.
+  #   trustedTools: the tools that may be installed, by full mise name
+  #     (`aqua:jqlang/jq`; a shorthand such as `terraform` takes the
+  #     backend its mise.lock entry records, and with no entry it is
+  #     reported). ISSUE-1013.
+  #   trustedRegistries: the download URLs mise.lock may record, the ones
+  #     `mise install --locked` downloads. Leave it out and they are not
+  #     checked; [] trusts none. ISSUE-1014.
+  #   trustedReplacement: where [settings] url_replacements may send
+  #     downloads. Absent or [] trusts none. ISSUE-1015.
+  #   trustedOptions: the URLs a tool option may set (api_url, url,
+  #     platforms.<p>.url, pip indexes). Absent or [] trusts none.
+  #     ISSUE-1016.
+  # sources:
+  #   enabled: true
+  #   trustedTools: ["core:*", "aqua:*", "github:my-org/*"]
+  #   trustedRegistries: ["https://github.com/*", "https://nodejs.org/*"]
+  #   trustedReplacement: []
+  #   trustedOptions: []
+  # Every mise project (a directory holding a mise config) declares the
+  # tasks CI is expected to run, as `mise run` sees them there (its own,
+  # its task directories', its parents'). Off by default. `required` is a
+  # list; each entry matches a task name or alias, globs allowed. A project
+  # missing any of them is ISSUE-1017.
+  # tasks:
+  #   enabled: true
+  #   required: [lint, test]
+  # Tool keys exempted from every mise check, globs allowed.
+  exemptPackages: []
+  # Repository paths whose mise files are not checked, for example
+  # fixtures ("examples/**", "testdata/**"). A file there that cannot be
+  # read does not stop the run. `*` stays within a directory, `**`
+  # crosses directories.
+  exemptPaths: []

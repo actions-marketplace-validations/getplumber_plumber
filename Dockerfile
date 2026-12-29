@@ -1,9 +1,13 @@
 # Build stage
-# golang:1.26-alpine — pinned to a digest shipping Go 1.26.6 (fixes stdlib
-# advisories GO-2026-5026, GO-2026-5972, GO-2026-6089, GO-2026-6090, all High).
+# golang:1.27-alpine, pinned to a digest shipping Go 1.27.5.
 # Bump this digest when go.mod's `toolchain` is raised so the bundled compiler
 # carries stdlib security fixes.
-FROM golang:1.26-alpine@sha256:70b46548e42db77e0966aaf3619fd068734dc6c77584d526b91126504fd95816 AS builder
+#
+# --platform=$BUILDPLATFORM: the compiler runs on the machine doing the
+# build and cross-compiles for the target (TARGETOS/TARGETARCH below), instead
+# of running under QEMU emulation for every non-native platform of a
+# multi-arch build.
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:cf2fc05a29c7c40e7e14c6528ed5ca016d2b82daa1104c8004d9679589c7ed4d AS builder
 
 # Set working directory
 WORKDIR /app
@@ -33,8 +37,12 @@ ARG VERSION=dev
 ARG COMMIT=none
 ARG BUILD_DATE=unknown
 
-# Build static binary
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X github.com/getplumber/plumber/cmd.Version=${VERSION} -X github.com/getplumber/plumber/cmd.Commit=${COMMIT} -X github.com/getplumber/plumber/cmd.BuildDate=${BUILD_DATE}" -o plumber .
+# Build a static binary for the TARGET platform. TARGETOS and TARGETARCH are
+# set by BuildKit for each platform of the build (linux/amd64 and linux/arm64
+# in release.yml). A hard-coded GOARCH=amd64 here put an x86-64 binary into
+# the arm64 image of every multi-arch release up to v0.5.15.
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-s -w -X github.com/getplumber/plumber/cmd.Version=${VERSION} -X github.com/getplumber/plumber/cmd.Commit=${COMMIT} -X github.com/getplumber/plumber/cmd.BuildDate=${BUILD_DATE}" -o plumber .
 
 # Final stage - Alpine (small, has shell for CI compatibility)
 # Named `runtime` so CI can target it with build-push-action's `no-cache-filter:
@@ -42,7 +50,13 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w -X github.com
 # that, BuildKit caches this layer (its key is the pinned base digest + the literal
 # RUN command, neither of which changes between releases) and `apk upgrade` silently
 # stops pulling OS security fixes, leaving published images on stale openssl/curl/git.
-FROM alpine:3.22@sha256:55ae5d250caebc548793f321534bc6a8ef1d116f334f18f4ada1b2daad3251b2 AS runtime
+#
+# Track the current stable Alpine branch, not just the latest patch of an older
+# one: 3.22 is frozen on curl/libcurl 8.14.1-r3 and git 2.49.1-r0, which carry
+# Critical/High CVEs with NO fixed package in the 3.22 repo (so `apk upgrade`
+# cannot clear them). Alpine 3.23 ships curl 8.22.0-r0 and git 2.52.0-r0, which
+# resolve them. Bump this digest when a newer stable Alpine branch is released.
+FROM alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 AS runtime
 
 # Upgrade base packages (including OpenSSL) and install CA certificates +
 # git. Plumber shells out to `git` for auto-detection of the remote URL,

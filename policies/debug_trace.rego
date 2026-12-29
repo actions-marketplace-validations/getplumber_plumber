@@ -15,6 +15,8 @@ package debug_trace
 
 import rego.v1
 
+import data.lib.location
+
 deny contains finding if {
 	count(input.config.debugTrace.forbiddenVariables) > 0
 	some i
@@ -26,12 +28,13 @@ deny contains finding if {
 	finding := {
 		"code":            "ISSUE-203",
 		"severity":        "critical",
-		"message":         sprintf("%s = %q (job %q)", [k, v, job.name]),
+		"message":         sprintf("Job `%s` sets the debug variable `%s` to %q.", [job.name, k, v]),
 		"job":             job.name,
 		"variableName":    k,
 		"value":           v,
 		"valueProvenance": "ci_file",
 		"location":        job.name,
+		"line":            _debug_line(job, k),
 	}
 }
 
@@ -47,11 +50,16 @@ deny contains finding if {
 	finding := {
 		"code":            "ISSUE-203",
 		"severity":        "critical",
-		"message":         sprintf("%s = %q (global variables)", [k, v]),
+		"message":         sprintf("The root `variables:` keyword of the CI configuration sets the debug variable `%s` to %q.", [k, v]),
 		"variableName":    k,
 		"value":           v,
 		"valueProvenance": "ci_file",
-		"location":        "global",
+		# root_variables, not "global": the root `variables:` keyword of the CI
+		# file is what this finding points at, and "global" read on the issues
+		# page as a scope rather than a place (2026-09-22 review, ruling R5).
+		# R5 names the concept, a root `variables:` override, so ISSUE-205's
+		# root form carries the identical value.
+		"location":        "root_variables",
 	}
 }
 
@@ -78,12 +86,13 @@ deny contains finding if {
 	finding := {
 		"code":            "ISSUE-203",
 		"severity":        "critical",
-		"message":         sprintf("%s uses a GitHub expression %q (job %q) — debug logging cannot be verified off statically", [k, v, job.name]),
+		"message":         sprintf("Job `%s` sets the debug variable `%s` to the expression %q, which cannot be verified off statically.", [job.name, k, v]),
 		"job":             job.name,
 		"variableName":    k,
 		"value":           v,
 		"valueProvenance": "ci_file",
 		"location":        job.name,
+		"line":            _debug_line(job, k),
 	}
 }
 
@@ -102,12 +111,37 @@ deny contains finding if {
 	finding := {
 		"code":         "ISSUE-203",
 		"severity":     "critical",
-		"message":      sprintf("job %q writes %q to $GITHUB_ENV — enables runner debug logging for subsequent steps", [job.name, var_name]),
+		"message":      sprintf("Job `%s` writes the debug variable `%s` to `$GITHUB_ENV`.", [job.name, var_name]),
 		"job":          job.name,
 		"variableName": var_name,
 		"location":     job.name,
+		"line":         _debug_line(job, var_name),
 	}
 }
+
+# _debug_line: where the job sets the debug variable name (#572), the
+# first of its env: entry and its $GITHUB_ENV writes. The env and the
+# $GITHUB_ENV branches share one identity, so they must report one line.
+_debug_line(job, name) := location.first({location.variable_line(job, name), _github_env_line(job, name)})
+
+# _github_env_line: the first script line writing var_name to $GITHUB_ENV,
+# the script's own first line when the write and the name sit on
+# different lines (a heredoc).
+_github_env_line(job, var_name) := location.first({n |
+	some j, script in job.scripts
+	_writes_to_github_env(script)
+	_script_mentions_var(script, var_name)
+	n := _github_env_script_line(job, j, script, var_name)
+})
+
+_github_env_script_line(job, j, script, var_name) := n if {
+	n := location.first({location.script_line(job, j, li) |
+		some li, l in split(script, "\n")
+		_writes_to_github_env(l)
+		_script_mentions_var(l, var_name)
+	})
+	n > 0
+} else := location.script_line(job, j, 0)
 
 _is_expression(v) if regex.match(`\$\{\{`, v)
 

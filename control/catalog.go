@@ -3,6 +3,8 @@ package control
 import (
 	"github.com/getplumber/plumber/configuration"
 	opaengine "github.com/getplumber/plumber/internal/engine/opa"
+	"reflect"
+	"strings"
 )
 
 // ControlEntry is the canonical per-control view consumed by the
@@ -29,13 +31,13 @@ func GitLabControls(pc *configuration.PlumberConfig) []ControlEntry {
 		return nil
 	}
 	c := pc.ControlsFor("gitlab")
-	entries := make([]ControlEntry, 0, 15)
+	entries := make([]ControlEntry, 0, 17)
 
-	// Container images must not use forbidden tags
+	// Container images must not use forbidden reference
 	cfgForbiddenTags := c.ContainerImageMustNotUseForbiddenTags
-	name := "Container images must not use forbidden tags"
+	name := "Container images must not use forbidden reference"
 	if cfgForbiddenTags != nil && cfgForbiddenTags.IsPinnedByDigestRequired() {
-		name = "Container images must not use forbidden tags (pinned by digest)"
+		name = "Container images must not use forbidden reference (pinned by digest)"
 	}
 	entries = append(entries, ControlEntry{
 		DisplayName: name,
@@ -51,6 +53,11 @@ func GitLabControls(pc *configuration.PlumberConfig) []ControlEntry {
 		DisplayName: "Branch must be protected",
 		ControlName: "branchMustBeProtected",
 		Skipped:     c.BranchMustBeProtected == nil || !c.BranchMustBeProtected.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
+		DisplayName: "Tag must be protected",
+		ControlName: "tagMustBeProtected",
+		Skipped:     c.TagMustBeProtected == nil || !c.TagMustBeProtected.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
 		DisplayName: "MR approval rules must require a minimum number of approvals",
@@ -71,6 +78,16 @@ func GitLabControls(pc *configuration.PlumberConfig) []ControlEntry {
 		DisplayName: "MR settings must be compliant",
 		ControlName: "mergeRequestSettingsMustBeCompliant",
 		Skipped:     c.MergeRequestSettingsMustBeCompliant == nil || !c.MergeRequestSettingsMustBeCompliant.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
+		DisplayName: "Number of project members must respect a quota",
+		ControlName: "numberOfProjectMembersMustRespectQuota",
+		Skipped:     c.NumberOfProjectMembersMustRespectQuota == nil || !c.NumberOfProjectMembersMustRespectQuota.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
+		DisplayName: "Jobs must run on authorized runners",
+		ControlName: "jobsMustRunOnAuthorizedRunners",
+		Skipped:     c.JobsMustRunOnAuthorizedRunners == nil || !c.JobsMustRunOnAuthorizedRunners.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
 		DisplayName: "CI/CD variables must be protected",
@@ -118,6 +135,16 @@ func GitLabControls(pc *configuration.PlumberConfig) []ControlEntry {
 		Skipped:     c.PipelineMustIncludeTemplate == nil || !c.PipelineMustIncludeTemplate.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
+		DisplayName: "Components must come from authorized sources",
+		ControlName: "componentMustComeFromAuthorizedSources",
+		Skipped:     c.ComponentMustComeFromAuthorizedSources == nil || !c.ComponentMustComeFromAuthorizedSources.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
+		DisplayName: "Functions must come from authorized sources",
+		ControlName: "functionMustComeFromAuthorizedSources",
+		Skipped:     c.FunctionMustComeFromAuthorizedSources == nil || !c.FunctionMustComeFromAuthorizedSources.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
 		DisplayName: "Pipeline must not enable debug trace",
 		ControlName: "pipelineMustNotEnableDebugTrace",
 		Skipped:     c.PipelineMustNotEnableDebugTrace == nil || !c.PipelineMustNotEnableDebugTrace.IsEnabled(),
@@ -162,12 +189,12 @@ func GitHubControls(pc *configuration.PlumberConfig) []ControlEntry {
 		return nil
 	}
 	c := pc.ControlsFor("github")
-	entries := make([]ControlEntry, 0, 23)
+	entries := make([]ControlEntry, 0, 24)
 
 	cfgForbiddenTags := c.ContainerImageMustNotUseForbiddenTags
-	name := "Container images must not use forbidden tags"
+	name := "Container images must not use forbidden reference"
 	if cfgForbiddenTags != nil && cfgForbiddenTags.IsPinnedByDigestRequired() {
-		name = "Container images must not use forbidden tags (pinned by digest)"
+		name = "Container images must not use forbidden reference (pinned by digest)"
 	}
 	entries = append(entries, ControlEntry{
 		DisplayName: name,
@@ -188,6 +215,16 @@ func GitHubControls(pc *configuration.PlumberConfig) []ControlEntry {
 		DisplayName: "Branch must be protected",
 		ControlName: "branchMustBeProtected",
 		Skipped:     c.BranchMustBeProtected == nil || !c.BranchMustBeProtected.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
+		DisplayName: "Jobs must run on authorized runners",
+		ControlName: "jobsMustRunOnAuthorizedRunners",
+		Skipped:     c.JobsMustRunOnAuthorizedRunners == nil || !c.JobsMustRunOnAuthorizedRunners.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
+		DisplayName: "Tag must be protected",
+		ControlName: "tagMustBeProtected",
+		Skipped:     c.TagMustBeProtected == nil || !c.TagMustBeProtected.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
 		DisplayName: "Security jobs must not be weakened",
@@ -245,6 +282,11 @@ func GitHubControls(pc *configuration.PlumberConfig) []ControlEntry {
 		Skipped:     c.WorkflowsMustDeclarePermissions == nil || !c.WorkflowsMustDeclarePermissions.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
+		DisplayName: "Workflow files must be valid",
+		ControlName: "workflowsMustBeValid",
+		Skipped:     c.WorkflowsMustBeValid == nil || !c.WorkflowsMustBeValid.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
 		DisplayName: "Workflows must include required actions",
 		ControlName: "workflowMustIncludeRequiredActions",
 		Skipped:     c.WorkflowMustIncludeRequiredActions == nil || !c.WorkflowMustIncludeRequiredActions.IsEnabled(),
@@ -270,6 +312,11 @@ func GitHubControls(pc *configuration.PlumberConfig) []ControlEntry {
 		Skipped:     c.ActionRefsMustExistUpstream == nil || !c.ActionRefsMustExistUpstream.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
+		DisplayName: "Workflow lockfile must list every reference",
+		ControlName: "workflowLockfileMustListReferences",
+		Skipped:     c.WorkflowLockfileMustListReferences == nil || !c.WorkflowLockfileMustListReferences.IsEnabled(),
+	})
+	entries = append(entries, ControlEntry{
 		DisplayName: "Actions must not carry known CVEs",
 		ControlName: "actionsMustNotCarryKnownCVEs",
 		Skipped:     c.ActionsMustNotCarryKnownCVEs == nil || !c.ActionsMustNotCarryKnownCVEs.IsEnabled(),
@@ -280,9 +327,9 @@ func GitHubControls(pc *configuration.PlumberConfig) []ControlEntry {
 		Skipped:     c.ActionsMustNotExecuteMutableRemoteCode == nil || !c.ActionsMustNotExecuteMutableRemoteCode.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
-		DisplayName: "Release workflows must not restore an untrusted cache",
-		ControlName: "releaseWorkflowsMustNotRestoreUntrustedCache",
-		Skipped:     c.ReleaseWorkflowsMustNotRestoreUntrustedCache == nil || !c.ReleaseWorkflowsMustNotRestoreUntrustedCache.IsEnabled(),
+		DisplayName: "Untrusted triggers must not write the cache",
+		ControlName: "untrustedTriggersMustNotWriteCache",
+		Skipped:     c.UntrustedTriggersMustNotWriteCache == nil || !c.UntrustedTriggersMustNotWriteCache.IsEnabled(),
 	})
 	entries = append(entries, ControlEntry{
 		DisplayName: "Pipeline must not enable debug trace",
@@ -330,137 +377,60 @@ func isSecurityJobsWeakenedSkipped(cfg *configuration.SecurityJobsWeakenedContro
 // ControlsConfig (use pc.ControlsFor("gitlab") or
 // pc.ControlsFor("github")).
 // DisabledControlNames returns the set of control names that are disabled
-// (nil or enabled:false) in the given ControlsConfig.
+// (nil or enabled:false) in the given ControlsConfig, keyed by the yaml name
+// of each ControlsConfig field.
 //
-// WARNING: this is a HAND-WRITTEN if-chain, not a derivation. It does NOT
-// stay in sync with GitLabControls/GitHubControls automatically, and no
-// test compares them, so adding a control to either catalog without adding
-// a branch here silently breaks its disable path: the control renders as
-// "skipped" in the terminal table and the legacy JSON, while its findings
-// still survive FilterFindingsByEnabledControls into SARIF, GLSAST, PBOM
-// and the score. For a Critical code that means a 30-point malus and an E
-// on a control the user believes is off. Keep the branch count equal to
-// the union of the two catalogs.
+// DERIVED, not hand-written: every field of ControlsConfig is walked and asked
+// IsEnabled, so a control added to the struct is covered the moment it exists.
+// The previous if-chain had to be extended by hand for every new control and
+// never was for actionRefsMustExistUpstream, so a config that disabled it still
+// let its findings through FilterFindingsByEnabledControls into SARIF, GLSAST,
+// PBOM and the score. TestDisabledControlNames_MatchesCatalogSkipFlags pins this
+// map against the catalog's own Skipped flags so the two cannot drift again.
+//
+// One control keeps a rule of its own: securityJobsMustNotBeWeakened is also
+// disabled when its parent is on but every sub-check is off (see
+// isSecurityJobsWeakenedSkipped).
 func DisabledControlNames(c *configuration.ControlsConfig) map[string]bool {
 	out := map[string]bool{}
 	if c == nil {
 		return out
 	}
-	if cfg := c.ContainerImageMustNotUseForbiddenTags; cfg == nil || !cfg.IsEnabled() {
-		out["containerImageMustNotUseForbiddenTags"] = true
-	}
-	if cfg := c.ContainerImageMustComeFromAuthorizedSources; cfg == nil || !cfg.IsEnabled() {
-		out["containerImageMustComeFromAuthorizedSources"] = true
-	}
-	if cfg := c.BranchMustBeProtected; cfg == nil || !cfg.IsEnabled() {
-		out["branchMustBeProtected"] = true
-	}
-	if cfg := c.MergeRequestApprovalRulesMustRequireMinimumApprovals; cfg == nil || !cfg.IsEnabled() {
-		out["mergeRequestApprovalRulesMustRequireMinimumApprovals"] = true
-	}
-	if cfg := c.MergeRequestApprovalRulesMustCoverAllProtectedBranches; cfg == nil || !cfg.IsEnabled() {
-		out["mergeRequestApprovalRulesMustCoverAllProtectedBranches"] = true
-	}
-	if cfg := c.MergeRequestApprovalSettingsMustBeCompliant; cfg == nil || !cfg.IsEnabled() {
-		out["mergeRequestApprovalSettingsMustBeCompliant"] = true
-	}
-	if cfg := c.MergeRequestSettingsMustBeCompliant; cfg == nil || !cfg.IsEnabled() {
-		out["mergeRequestSettingsMustBeCompliant"] = true
-	}
-	if cfg := c.CicdVariablesMustBeProtected; cfg == nil || !cfg.IsEnabled() {
-		out["cicdVariablesMustBeProtected"] = true
-	}
-	if cfg := c.CicdVariablesMustBeMasked; cfg == nil || !cfg.IsEnabled() {
-		out["cicdVariablesMustBeMasked"] = true
-	}
-	if cfg := c.ProjectMustHaveSecurityPolicySource; cfg == nil || !cfg.IsEnabled() {
-		out["projectMustHaveSecurityPolicySource"] = true
-	}
-	if cfg := c.PipelineMustNotIncludeHardcodedJobs; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustNotIncludeHardcodedJobs"] = true
-	}
-	if cfg := c.ExternalRefsMustNotCollide; cfg == nil || !cfg.IsEnabled() {
-		out["externalRefsMustNotCollide"] = true
-	}
-	if cfg := c.IncludesMustBeUpToDate; cfg == nil || !cfg.IsEnabled() {
-		out["includesMustBeUpToDate"] = true
-	}
-	if cfg := c.IncludesMustNotUseForbiddenVersions; cfg == nil || !cfg.IsEnabled() {
-		out["includesMustNotUseForbiddenVersions"] = true
-	}
-	if cfg := c.PipelineMustIncludeComponent; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustIncludeComponent"] = true
-	}
-	if cfg := c.PipelineMustIncludeTemplate; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustIncludeTemplate"] = true
-	}
-	if cfg := c.PipelineMustNotEnableDebugTrace; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustNotEnableDebugTrace"] = true
-	}
-	if cfg := c.PipelineMustNotUseUnsafeVariableExpansion; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustNotUseUnsafeVariableExpansion"] = true
-	}
-	if isSecurityJobsWeakenedSkipped(c.SecurityJobsMustNotBeWeakened) {
-		out["securityJobsMustNotBeWeakened"] = true
-	}
-	if cfg := c.PipelineMustNotExecuteUnverifiedScripts; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustNotExecuteUnverifiedScripts"] = true
-	}
-	if cfg := c.PipelineMustNotOverrideJobVariables; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustNotOverrideJobVariables"] = true
-	}
-	if cfg := c.PipelineMustNotUseDockerInDocker; cfg == nil || !cfg.IsEnabled() {
-		out["pipelineMustNotUseDockerInDocker"] = true
-	}
-	if cfg := c.ActionsMustBePinnedByCommitSha; cfg == nil || !cfg.IsEnabled() {
-		out["actionsMustBePinnedByCommitSha"] = true
-	}
-	if cfg := c.GithubActionMustComeFromAuthorizedSources; cfg == nil || !cfg.IsEnabled() {
-		out["githubActionMustComeFromAuthorizedSources"] = true
-	}
-	if cfg := c.WorkflowMustNotInjectUserInputInScripts; cfg == nil || !cfg.IsEnabled() {
-		out["workflowMustNotInjectUserInputInScripts"] = true
-	}
-	if cfg := c.WorkflowMustNotWriteUntrustedContentToGitHubEnv; cfg == nil || !cfg.IsEnabled() {
-		out["workflowMustNotWriteUntrustedContentToGitHubEnv"] = true
-	}
-	if cfg := c.WorkflowMustNotExportEntireSecretsContext; cfg == nil || !cfg.IsEnabled() {
-		out["workflowMustNotExportEntireSecretsContext"] = true
-	}
-	if cfg := c.WorkflowMustNotUseDangerousTriggers; cfg == nil || !cfg.IsEnabled() {
-		out["workflowMustNotUseDangerousTriggers"] = true
-	}
-	if cfg := c.PullRequestTargetMustNotCheckoutHead; cfg == nil || !cfg.IsEnabled() {
-		out["pullRequestTargetMustNotCheckoutHead"] = true
-	}
-	if cfg := c.CheckoutMustNotPersistCredentials; cfg == nil || !cfg.IsEnabled() {
-		out["checkoutMustNotPersistCredentials"] = true
-	}
-	if cfg := c.WorkflowsMustDeclarePermissions; cfg == nil || !cfg.IsEnabled() {
-		out["workflowsMustDeclarePermissions"] = true
-	}
-	if cfg := c.ReusableWorkflowsMustNotInheritSecrets; cfg == nil || !cfg.IsEnabled() {
-		out["reusableWorkflowsMustNotInheritSecrets"] = true
-	}
-	if cfg := c.WorkflowMustIncludeRequiredActions; cfg == nil || !cfg.IsEnabled() {
-		out["workflowMustIncludeRequiredActions"] = true
-	}
-	if cfg := c.WorkflowMustNotGrantPermissionsWriteAll; cfg == nil || !cfg.IsEnabled() {
-		out["workflowMustNotGrantPermissionsWriteAll"] = true
-	}
-	if cfg := c.ActionsMustNotBeArchived; cfg == nil || !cfg.IsEnabled() {
-		out["actionsMustNotBeArchived"] = true
-	}
-	if cfg := c.ActionsMustNotCarryKnownCVEs; cfg == nil || !cfg.IsEnabled() {
-		out["actionsMustNotCarryKnownCVEs"] = true
-	}
-	if cfg := c.ActionsMustNotExecuteMutableRemoteCode; cfg == nil || !cfg.IsEnabled() {
-		out["actionsMustNotExecuteMutableRemoteCode"] = true
-	}
-	if cfg := c.ReleaseWorkflowsMustNotRestoreUntrustedCache; cfg == nil || !cfg.IsEnabled() {
-		out["releaseWorkflowsMustNotRestoreUntrustedCache"] = true
+	v := reflect.ValueOf(c).Elem()
+	t := v.Type()
+	for i := 0; i < t.NumField(); i++ {
+		name := yamlFieldName(t.Field(i))
+		if name == "" {
+			continue
+		}
+		if name == "securityJobsMustNotBeWeakened" {
+			if isSecurityJobsWeakenedSkipped(c.SecurityJobsMustNotBeWeakened) {
+				out[name] = true
+			}
+			continue
+		}
+		field := v.Field(i)
+		if field.Kind() == reflect.Pointer && field.IsNil() {
+			out[name] = true
+			continue
+		}
+		e, ok := field.Interface().(interface{ IsEnabled() bool })
+		if !ok || !e.IsEnabled() {
+			out[name] = true
+		}
 	}
 	return out
+}
+
+// yamlFieldName is the key a ControlsConfig field carries in .plumber.yaml:
+// the first element of its yaml tag, or "" when the field is untagged or
+// skipped ("-").
+func yamlFieldName(f reflect.StructField) string {
+	name := strings.Split(f.Tag.Get("yaml"), ",")[0]
+	if name == "-" {
+		return ""
+	}
+	return name
 }
 
 // FilterFindingsByEnabledControls drops findings whose ControlName
@@ -577,4 +547,20 @@ func GitHubControlCompliance(_ string, _ *GitHubAnalysisStats, findings int) flo
 		return 0
 	}
 	return 100
+}
+
+// activeControls keeps the names a run actually evaluates: applicable to the
+// provider, not benched, enabled in c, and passing the include/skip filters.
+// It is FilterFindingsByEnabledControls's rule applied to control names, so
+// a failed policy (#489) counts only where its findings would have counted.
+func activeControls(names []string, provider string, c *configuration.ControlsConfig, includeOnly, skip []string) []string {
+	disabled := DisabledControlNames(c)
+	var out []string
+	for _, name := range names {
+		if !configuration.IsControlApplicableTo(name, provider) || configuration.IsBenched(provider, name) || disabled[name] || !ControlPassesFilter(name, includeOnly, skip) {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }

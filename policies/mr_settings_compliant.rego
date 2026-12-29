@@ -1,6 +1,7 @@
 # mr-settings-compliant — flag a project whose merge-request/merge settings do
 # not match the operator's configured expectations (GitLab: Settings > Merge
 # requests — merge method, squash policy, merge trains, source-branch removal,
+# the pipelines-must-succeed and all-threads-must-be-resolved merge checks,
 # and related options). GitLab-only singleton finding (one per project); the
 # legacy platform's identity was empty, so the identity here is the code alone —
 # changing WHICH settings deviate does not re-key the finding.
@@ -23,23 +24,55 @@
 # absent here — when the project payload could not be read; the rule abstains
 # then, so the control reports not-evaluable, not a pass. Merge trains and
 # merged-results pipelines are GitLab Premium/Ultimate (false on Free); the
-# other settings exist on every tier, so no tier caveat applies to this control.
+# other settings, the two merge checks (pipelines must succeed, all threads must
+# be resolved) included, exist on every tier (Free too), so no tier caveat
+# applies to this control.
 package mr_settings_compliant
 
 import rego.v1
 
-# The settings the control can check, mapping each key to a human-readable
-# label used in the finding message. Listed once so the deviation set and the
-# message cannot drift apart.
+# The settings the control can check, mapping each key to the subject of its
+# clause in the finding message: the setting named the way GitLab's own merge
+# request settings page names it, with the verb that agrees with it. Listed
+# once so the deviation set and the message cannot drift apart.
 _labels := {
-	"mergeMethod": "merge method",
-	"squashOption": "squash option",
-	"mergePipelinesEnabled": "merged results pipelines",
-	"mergeTrainsEnabled": "merge trains",
-	"allowMergeOnSkippedPipeline": "allow merge on skipped pipeline",
-	"resolveOutdatedDiffDiscussions": "resolve outdated diff discussions",
-	"printingMergeRequestLinkEnabled": "print merge request link on push",
-	"removeSourceBranchAfterMerge": "remove source branch after merge",
+	"mergeMethod": "Merge method is",
+	"squashOption": "Squash is",
+	"mergePipelinesEnabled": "Merged results pipelines are",
+	"mergeTrainsEnabled": "Merge trains are",
+	"allowMergeOnSkippedPipeline": "Merging on a skipped pipeline is",
+	"resolveOutdatedDiffDiscussions": "Resolving outdated diff discussions is",
+	"printingMergeRequestLinkEnabled": "Printing the merge request link on push is",
+	"removeSourceBranchAfterMerge": "Removing the source branch after merge is",
+	"pipelinesMustSucceed": "Pipelines must succeed is",
+	"allThreadsMustBeResolved": "All threads must be resolved is",
+}
+
+# The two enum settings travel as GitLab API tokens, meaningless to a reader
+# of the issues page, which shows this message verbatim. Each value is
+# rendered as the label GitLab itself shows for it.
+#
+# The maps cover every token GitLab defines today. Config validation rejects
+# an unknown one on the EXPECTED side at load time; the ACTUAL side comes from
+# the API and is never validated, so a token GitLab adds later arrives here
+# unmapped and the fallback renders it verbatim rather than mapping it to
+# something it is not. That is caught, not merely tolerated: the message-style
+# lint (policies/message_style_test.go, enumClauseAllowlists) asserts that the
+# text rendered on BOTH sides of these clauses is one of the labels below, so
+# an unmapped token fails the build the first time a fixture renders it. That
+# is the maintenance contract: a new merge method or squash option in GitLab
+# means a new entry here, and the lint is what says so.
+_merge_method_labels := {
+	"merge": "Merge commit",
+	"ff": "Fast-forward merge",
+	"rebase_merge": "Rebase and merge",
+}
+
+_squash_labels := {
+	"never": "Never",
+	"always": "Always",
+	"default_on": "Allow, on by default",
+	"default_off": "Allow, off by default",
 }
 
 deny contains finding if {
@@ -53,8 +86,8 @@ deny contains finding if {
 		"code": "ISSUE-506",
 		"severity": "medium",
 		"message": sprintf(
-			"merge request settings do not match the configured expectations: %s",
-			[concat("; ", clauses)],
+			"Merge request settings do not match the policy: %s.",
+			[concat(", ", clauses)],
 		),
 		"deviatingSettings": deviations,
 	}
@@ -69,9 +102,25 @@ _deviations(settings, cfg) := sort([name |
 	expected != actual
 ])
 
-# _clause renders one deviation as a human-readable "<label> is <actual>
-# (expected <expected>)" phrase.
+# _clause renders one deviation as a human-readable "<subject> <actual>
+# (expected <expected>)" phrase, e.g. `Merge method is "Merge commit"
+# (expected "Fast-forward merge")` or `Merge trains are disabled (expected
+# enabled)`.
 _clause(name, settings, cfg) := sprintf(
-	"%s is %v (expected %v)",
-	[_labels[name], settings[name], cfg[name]],
+	"%s %s (expected %s)",
+	[_labels[name], _value_text(name, settings[name]), _value_text(name, cfg[name])],
 )
+
+# _value_text renders one setting value as a reader sees it in GitLab: the two
+# enums as their quoted labels, every other setting (all booleans) as enabled
+# or disabled. The last fallback exists only so an unexpected shape renders as
+# something rather than making the whole clause undefined.
+_value_text(name, value) := sprintf("%q", [object.get(_merge_method_labels, value, value)]) if {
+	name == "mergeMethod"
+} else := sprintf("%q", [object.get(_squash_labels, value, value)]) if {
+	name == "squashOption"
+} else := "enabled" if {
+	value == true
+} else := "disabled" if {
+	value == false
+} else := sprintf("%v", [value])
